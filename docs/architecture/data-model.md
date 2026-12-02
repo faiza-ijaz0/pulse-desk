@@ -535,6 +535,11 @@ Consequences, each covered by a coordinated test in `concurrency.int.test.ts`:
 - Transactions aborted by a deadlock or serialization failure (P2034), or by a foreign key
   raced by a concurrent delete (P2003), are re-run from scratch up to three times
   (`apps/api/src/lib/transactions.ts`). This is a safety net; the lock order is the mechanism.
+  When the statement PostgreSQL aborted is a raw query, such as the `SELECT … FOR UPDATE` /
+  `FOR KEY SHARE` row locks most writers take first, Prisma reports every database error as
+  P2010 ("Raw query failed") instead; the same deadlock (`40P01`) and serialization failure
+  (`40001`) are recognized inside it (`postgresErrorCode` in `packages/db/src/errors.ts`) and
+  retried the same way. Any other P2010 is a bug, not a race, and is never retried.
 - Ownership transfer locks both membership rows (in user-ID order, `FOR NO KEY UPDATE`) and
   then the Organization row, like a role change, so it serializes with role changes, removals,
   leaving and another transfer. Leaving locks the leaver's membership `FOR UPDATE` like a removal.

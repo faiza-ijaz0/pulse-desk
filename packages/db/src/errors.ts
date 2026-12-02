@@ -33,6 +33,24 @@ export function prismaErrorCode(error: unknown): string | undefined {
 }
 
 /**
+ * The PostgreSQL SQLSTATE (e.g. `40P01`) behind a Prisma error that came through the driver
+ * adapter, if there is one. A raw query (`$queryRaw`, `$executeRaw`) that the database aborts
+ * always surfaces as `P2010` ("Raw query failed"), whatever the cause, with the adapter's error
+ * kept in `meta.driverAdapterError`; its `cause.originalCode` is the SQLSTATE (set by
+ * @prisma/adapter-pg). Model queries map some of these to their own codes instead (a deadlock
+ * becomes P2034), so this matters for raw queries such as `SELECT … FOR UPDATE` row locks.
+ */
+export function postgresErrorCode(error: unknown): string | undefined {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return undefined;
+  const adapterError: unknown = error.meta?.driverAdapterError;
+  if (typeof adapterError !== 'object' || adapterError === null) return undefined;
+  const cause: unknown = (adapterError as { cause?: unknown }).cause;
+  if (typeof cause !== 'object' || cause === null) return undefined;
+  const code: unknown = (cause as { originalCode?: unknown }).originalCode;
+  return typeof code === 'string' ? code : undefined;
+}
+
+/**
  * The error code when `error` means the database is unreachable or refused the connection,
  * otherwise undefined. Callers answer 503 and log the code; the message is never shown to users.
  */
