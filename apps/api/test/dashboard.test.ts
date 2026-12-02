@@ -31,6 +31,7 @@ function workload(assigneeUserId: string | null, counts: Partial<WorkloadRow>): 
     awaitingFirstResponse: 0,
     none: 0,
     met: 0,
+    paused: 0,
     on_track: 0,
     at_risk: 0,
     first_response_breached: 0,
@@ -124,6 +125,23 @@ describe('dashboard service', () => {
     ]);
   });
 
+  it('totals paused tickets (resolution paused while PENDING) like every other state', async () => {
+    const { service } = serviceWith({
+      statusCounts: [{ status: 'PENDING', count: 3 }],
+      workload: [
+        workload(AGENT, { active: 2, pending: 2, paused: 2 }),
+        workload(null, { active: 1, pending: 1, paused: 1 }),
+      ],
+      members: [{ userId: AGENT, role: 'AGENT', user: { name: 'Busy Agent' } }],
+    });
+    const summary = dashboardSummaryResponseSchema.parse(await service.summary(tenant('OWNER')));
+    expect(summary.sla.active).toMatchObject({ paused: 3, on_track: 0, met: 0 });
+    // A paused ticket is neither at risk nor breached.
+    expect(summary.agents).toEqual([
+      expect.objectContaining({ userId: AGENT, active: 2, atRisk: 0, breached: 0 }),
+    ]);
+  });
+
   it('totals the per-assignee rows and keeps members without tickets', async () => {
     const { service } = serviceWith({
       statusCounts: [
@@ -152,6 +170,7 @@ describe('dashboard service', () => {
     expect(summary.sla.active).toEqual({
       none: 1,
       met: 0,
+      paused: 0,
       on_track: 1,
       at_risk: 1,
       first_response_breached: 0,

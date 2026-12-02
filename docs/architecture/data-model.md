@@ -83,7 +83,185 @@ SLA clocks: `firstResponseDueAt` is met by the first `PUBLIC` agent message.
 come from the organization's default SLA policy at creation and follow priority changes
 while still unmet. A due date that has already been reached is kept, so changing the
 priority can't turn a missed target back into one on track.
-Business-hours calendars and pausing the clock while `PENDING` are planned later.
+Business-hours calendars are planned later.
+
+**Resolution pause while `PENDING` (M8).** Only the resolution SLA pauses, and only while the
+ticket is `PENDING` (waiting on the customer); first response never pauses, and `ON_HOLD` keeps
+running. Two `Ticket` columns hold it:
+
+- `slaPausedAt` (`timestamp(3)`, nullable): when the current pause began. Set on entering
+  `PENDING`, cleared on leaving it; never set on any other status.
+- `slaPausedMs` (`BIGINT`, default 0): the total of finished pauses, in milliseconds.
+
+Leaving `PENDING` (to `OPEN`, `ON_HOLD` or `SOLVED`) adds the pause to `slaPausedMs` and pushes
+`resolutionDueAt` out by it, but only if the pause began at or before the due date and no
+breach was recorded: a pause never rescues a missed target. Stored due dates therefore include
+every finished pause. While paused, `evaluateSla` reads the clock at `slaPausedAt` and reports
+`paused` (or `breached` if it was already overdue then); the at-risk window excludes
+`slaPausedMs`. A priority change recomputes the resolution due date as creation + new target +
+`slaPausedMs` (an open pause is added when it ends), unless the due date was already reached at
+the clock's reading. All of this runs inside the ticket write, under its row lock
+(`packages/shared/src/sla-pause.ts`), so repeated or concurrent resumes count a pause once.
+The breach sweep never breaches a paused resolution and never writes the pause columns; the
+dashboard SQL classifies `paused` the same way as `evaluateSla`.
+
+The migration `20261110000000_sla_pause_while_pending` backfills `slaPausedAt` to the migration
+time for tickets already `PENDING`: they start pausing then, with no retroactive credit. It adds
+`Ticket_sla_pause_check`: `("slaPausedAt" IS NULL OR "status" = 'PENDING') AND "slaPausedMs" >= 0`.
+
+`slaPausedMs` is read as a JavaScript `bigint` by Prisma and converted to a number at the
+repository boundary (`pausedMsOf`); it is never serialized. API ticket responses carry
+`slaPausedAt` (ISO string or `null`) and the computed `sla` state only.
+
+#### SLA pause gate (M9)
+
+The pause is switched on and off by a one-row table, `SlaPauseGate` (`DORMANT` or `ACTIVE`,
+plus a contract version), so a pause start is only ever written by code that knows about it.
+Code: `apps/api/src/modules/sla/sla-pause-gate*.ts`; migration
+`20261130000000_sla_pause_gate`. The M8 migration above is left exactly as it was applied.
+
+Invariants (I1 is enforced by the database; I2 and I3 by the gate's writers; I4 by CHECKs):
+
+| ID  | Statement                                                                                       |
+| --- | ----------------------------------------------------------------------------------------------- |
+| I1  | `slaPausedAt` is set only on a `PENDING` ticket; `slaPausedMs >= 0` (`Ticket_sla_pause_check`). |
+| I2  | Gate `DORMANT` ⇒ no ticket has `slaPausedAt`. (`slaPausedMs > 0`, banked earlier, is allowed.)  |
+| I3  | Gate `ACTIVE` ⇒ every `PENDING` ticket has `slaPausedAt`.                                       |
+| I4  | Exactly one gate row (`id = 1`) on contract version 1.                                          |
+
+**First state.** The gate migration changes no ticket. It infers `ACTIVE` if any ticket already
+has a pause start (the M8 backfill or M8 code paused tickets on this database), otherwise
+`DORMANT`, so I2 holds from the start. Before inferring, it checks I1 and stops if it is broken;
+afterwards it checks I2 and the single row. An inferred `ACTIVE` gate with an unstamped `PENDING`
+ticket (I3 broken) is not repaired: the migration raises a warning, the API logs it at startup,
+and activation refuses to run over it.
+
+**Activation and deactivation** run in the API process with the same injected `Clock` as ticket
+writes, as the startup action `SLA_PAUSE_GATE_ACTION` (`none` by default, `activate` or
+`deactivate`), before the server listens. Each is one READ COMMITTED transaction:
+`SET LOCAL lock_timeout` (5 s), `statement_timeout` (20 s) and
+`idle_in_transaction_session_timeout` (10 s), then `LOCK TABLE "Ticket" IN EXCLUSIVE MODE` as
+the first statement touching tickets, then the gate row `FOR UPDATE`, then a check of the
+invariants, then the writes. Prisma bounds getting a connection (`maxWait`, 5 s) and the whole
+transaction (`timeout`, 30 s); its commit and its timeout rollback take turns on one lock, so a
+transaction that timed out is never committed afterwards.
+
+| Situation                                 | `activate`                                                          | `deactivate`                                                                                                                                                   |
+| ----------------------------------------- | ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DORMANT`, no pause start                 | Stamps every unstamped `PENDING` ticket and the gate with one `now` | No-op                                                                                                                                                          |
+| `ACTIVE`, I3 holds                        | No-op                                                               | Ends every pause at one captured `now`, as leaving `PENDING` does (banked; due date moved unless breached or already overdue), then the gate at the same `now` |
+| `ACTIVE`, unstamped `PENDING` (I3 broken) | Refused                                                             | As above; unstamped tickets get no credit                                                                                                                      |
+| `DORMANT` with pause starts (I2 broken)   | Refused                                                             | Refused                                                                                                                                                        |
+| Gate row missing, or another contract     | Refused                                                             | Refused                                                                                                                                                        |
+| Lock timeout, any error, crash, timeout   | Rolled back: nothing changed                                        | Rolled back: nothing changed                                                                                                                                   |
+
+Neither changes `updatedAt` or status. Deactivation re-checks I2 before committing.
+
+**Startup outcome.** The startup action is awaited to the end; nothing races it with a timer, so
+when the server starts listening the transaction has committed or rolled back and nothing of it
+can land later. If it fails, the API reads the gate back and logs whether this attempt's change
+is there: the gate records the attempt's exact instant (`activatedAt` / `deactivatedAt`), so a
+`COMMIT` whose reply was lost is reported as `committed`, a rollback as `not_committed`, a
+failure before the attempt chose its instant (a lock timeout) as `not_attempted`, and an
+unreachable database as `unknown` (run the action again: it is idempotent). The instance then
+keeps serving; this is safe whatever the outcome, because every ticket write reads the gate
+under its own row lock and follows the state actually committed. There is no automatic retry.
+After the server listens, a read-only invariant check logs violations and repairs nothing.
+
+How long the startup action can delay listening: up to `maxWait` (which, in Prisma 7, also
+bounds opening the pooled connection) + the transaction `timeout` + one in-flight statement
+(bounded by `statement_timeout`), and the same again for the read-back. One case is not bounded
+on the API side: a connection that dies silently while a statement is in flight (no TCP error,
+no keepalive), because Prisma's timeout rollback waits for that statement. The instance then
+does not start listening and its health check fails: visible, not silent. PostgreSQL, for its
+part, rolls the transaction back and releases the table lock on its own
+(`statement_timeout`, `idle_in_transaction_session_timeout`).
+
+**Ticket writes.** Only a `PATCH` that actually changes the status (to a status other than the
+current one) reads the gate: a plain read right after locking the ticket row, never before;
+ticket write transactions are pinned to READ COMMITTED. Activation's EXCLUSIVE lock conflicts
+with that row lock, so the gate can't change between the read and the commit, and the read sees
+any change committed before the lock was granted. `ACTIVE`: the M8 pause rules apply.
+`DORMANT`: no pause start is written (the pre-M8 behaviour), and a ticket that has one is
+refused as an I2 violation (500). A missing gate or another contract version refuses the write
+with 503 — the whole request, including any other fields sent with the status.
+
+Every other edit (priority, assignee, team, tags; or a `status` equal to the current one) never
+reads the gate, so it keeps working whatever the gate's state, even with the gate missing. None
+of them writes pause columns. A priority change still reads the ticket's stored pause columns
+(finished pauses in `slaPausedMs`, and a running pause start while `PENDING`), exactly as the
+breach sweep and the dashboard do; I2 keeps those columns consistent with the gate. Ticket
+creation, replies, auto-close and member, team or tag unassignment don't read the gate either.
+Neither does the breach sweep: it re-reads each ticket under its row lock, and rows are
+self-describing under I2.
+
+**Seed.** The development seed takes `LOCK TABLE "Ticket" IN ROW EXCLUSIVE MODE` as its first
+statement and then reads the gate `FOR SHARE`, in the same READ COMMITTED transaction, before
+writing anything. `ACTIVE`: seeded `PENDING` tickets get a pause start as before; `DORMANT`:
+none. It never changes the gate, and refuses to run (rolling back) if the gate is missing or on
+another contract.
+
+Why ROW EXCLUSIVE is enough, and why not EXCLUSIVE:
+
+- ROW EXCLUSIVE conflicts with EXCLUSIVE, so the seed and the gate's activation or deactivation
+  run strictly one after the other. Whichever is granted its Ticket lock first finishes first;
+  the other's next statements (READ COMMITTED) see its committed result. If the seed went first
+  under `DORMANT`, activation stamps the seeded `PENDING` tickets; under `ACTIVE` they are
+  already stamped. If activation went first, the seed reads the new state. Nothing else changes
+  the gate, and the gate is only changed after taking EXCLUSIVE, so it can't change during a seed.
+- ROW EXCLUSIVE does not conflict with ROW SHARE (`SELECT … FOR UPDATE`) or ROW EXCLUSIVE
+  (`INSERT`/`UPDATE`/`DELETE`), the only Ticket table locks API writes take, so the seed adds no
+  table-level waiting between itself and the API. An EXCLUSIVE seed lock did: ticket creation
+  locks the Organization row (numbering) before it needs ROW EXCLUSIVE on `"Ticket"`, while the
+  seed would hold EXCLUSIVE and then need that Organization row to delete it, a deadlock. Ticket
+  updates (reference rows `FOR KEY SHARE`, then the ticket) and member, team or tag removals
+  (their row, then tickets) formed the same cycle against the seed's cascading deletes.
+- The seed's own deletes and inserts take ROW EXCLUSIVE anyway, so its lock is never upgraded,
+  and the gate row is always taken after the Ticket table, as activation does.
+
+**States that can't be repaired automatically**, only reported: I3 broken (the unstamped
+ticket's waiting time is unknowable; deactivating then activating starts its pause from then);
+I2 broken (pause starts of unknown origin: adopting them by setting `ACTIVE`, or ending them, is
+a person's decision); a missing gate row or unknown contract; and pause starts already written
+with the database clock by the M8 backfill.
+
+**Rolling back to a pre-M8 API** requires deactivating the gate first and confirming it
+(`DORMANT`, no `slaPausedAt` anywhere): a pre-M8 API moving a paused ticket out of `PENDING` fails
+on `Ticket_sla_pause_check`. The gate may be `ACTIVE` without anyone activating it (inferred from
+the M8 backfill). Procedure, and the complete hand-undo of both migrations: `docs/deployment.md`,
+"Rolling back past the SLA pause (M8 and M9)".
+
+**Limitations.**
+
+1. **Clock skew across instances.** Each API process uses its own clock. A pause stamped by
+   instance A (offset δA) and ended by instance B (offset δB) is credited
+   `max(0, true pause + (δB − δA))`, and the due date moves by the same amount; the same holds
+   for one host whose clock steps. Breach detection and timestamps are exact only to within the
+   largest offset |δ|: a breach can be recorded up to |δ| early, or stamped before the stored
+   due date. With one monotonic clock, a sweep's run-start `now` can only delay a breach to the
+   next run, never record a false one. One serving instance is the documented deployment, but a
+   rolling deploy briefly overlaps two, so exact credit across instances is not claimed.
+2. **The M8 migration's own backfill and CHECK (the original M8 limitation).** The applied M8
+   migration is kept byte-for-byte, so on a database that still has pre-M8 data it stamps
+   `PENDING` tickets with the **database** clock (not the API's) and adds the CHECK. If pre-M8 API
+   code (A0) is still serving while it applies, A0 moving a stamped ticket out of `PENDING` fails
+   on `Ticket_sla_pause_check` (that request gets a 500; nothing is corrupted) until gate-aware
+   code is running. Mitigation: apply migrations with the API stopped. Removing this entirely
+   would mean rewriting an applied migration, which is not done.
+3. **A0 after activation.** Pre-M8 code still serving after activation can move a ticket into
+   `PENDING` without a pause start; that ticket's credit is lost, and the startup check reports
+   it. Activate only once every serving instance is gate-aware (two-step rollout,
+   `docs/deployment.md`).
+4. **Activation pauses ticket writes.** Activation and deactivation hold the Ticket table in
+   EXCLUSIVE mode, which stalls ticket writes and the sweeps (bounded by the timeouts above, and
+   proportional to the number of `PENDING` or paused tickets). Plain reads continue. A seed
+   running at the same time makes activation wait for it (and, past `lock_timeout`, fail with
+   nothing changed); it never blocks API writes at the table level.
+5. **Seed versus live writers (row level, as before M9).** The seed deletes and recreates its
+   own organizations. API writes to those organizations at the same moment still meet it on row
+   locks, as they did before the gate existed; any deadlock there is resolved by PostgreSQL
+   aborting one side (the API write is retried; the seed can be re-run), with nothing half-done.
+   The gate adds no new lock cycle.
 
 Every organization gets a default policy (`Standard`, with `DEFAULT_SLA_TARGETS` from
 `packages/shared/src/sla.ts`) in the same transaction that creates it at sign-up; the development
@@ -357,6 +535,20 @@ Consequences, each covered by a coordinated test in `concurrency.int.test.ts`:
 - Transactions aborted by a deadlock or serialization failure (P2034), or by a foreign key
   raced by a concurrent delete (P2003), are re-run from scratch up to three times
   (`apps/api/src/lib/transactions.ts`). This is a safety net; the lock order is the mechanism.
+- Ownership transfer locks both membership rows (in user-ID order, `FOR NO KEY UPDATE`) and
+  then the Organization row, like a role change, so it serializes with role changes, removals,
+  leaving and another transfer. Leaving locks the leaver's membership `FOR UPDATE` like a removal.
+- Organization deletion locks, in this order, every membership, team, tag, customer, SLA policy
+  and SLA target of the organization (`FOR UPDATE`, each table in key order), then the
+  Organization row, then deletes it (the cascade reaches tickets last). Writers that lock those
+  rows before the organization row therefore finish first, and later ones find nothing. Two
+  existing writers disagree with each other on membership-vs-team order (ticket writes lock
+  members then teams; adding a team member locks the team then the member), so deletion can still
+  meet one of them in a deadlock; PostgreSQL aborts one side and the bounded retry re-runs it.
+- The SLA pause gate's activation and deactivation take `LOCK TABLE "Ticket" IN EXCLUSIVE
+MODE` first and the gate row second; ticket status writes lock their ticket row first and only
+  then read the gate (no lock). Nothing locks the gate row and then touches tickets, so there is
+  no cycle: activation waits for in-flight ticket writes, and later ones wait for it.
 - Requests that change nothing write nothing: no timeline events, no audit entries.
 
 Case-insensitive uniqueness of team and tag names is enforced twice: by the API (serialized
@@ -438,6 +630,13 @@ Added for SLA automation (migration `20261027000000_sla_breach_markers_and_auto_
 | `Ticket_first_response_breach_sweep_idx` — partial index on `("firstResponseDueAt")`                                                                                    | Tickets with a first-response due date, no breach recorded, and no reply or a late one. The sweep query repeats the predicate. |
 | `Ticket_resolution_breach_sweep_idx` — partial index on `("resolutionDueAt")`                                                                                           | Tickets with a resolution due date, no breach recorded, and unsolved or solved late.                                           |
 | `Ticket_auto_close_sweep_idx` — partial index on `("solvedAt") WHERE "status" = 'SOLVED'`                                                                               | Solved tickets, oldest solve first.                                                                                            |
+
+Added for the SLA pause gate (migration `20261130000000_sla_pause_gate`; see "SLA pause gate"):
+
+| Constraint                            | Purpose                                                 |
+| ------------------------------------- | ------------------------------------------------------- |
+| `SlaPauseGate_singleton_check`        | The gate is a single row, `id = 1`.                     |
+| `SlaPauseGate_contract_version_check` | Only contract version 1, the one this code understands. |
 
 Prisma does not model these objects. When generating a future migration with
 `pnpm db:migrate`, review the SQL and remove any statement that would drop them. (Prisma 7.10

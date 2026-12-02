@@ -23,6 +23,12 @@ describe('hasPermission', () => {
     expect(hasPermission('AGENT', 'analytics:read-all')).toBe(false);
   });
 
+  it('lets owners and admins read the audit log, never agents', () => {
+    expect(hasPermission('OWNER', 'audit:read')).toBe(true);
+    expect(hasPermission('ADMIN', 'audit:read')).toBe(true);
+    expect(hasPermission('AGENT', 'audit:read')).toBe(false);
+  });
+
   it('gives admins a strict superset of agent permissions', () => {
     for (const permission of PERMISSIONS) {
       if (hasPermission('AGENT', permission)) {

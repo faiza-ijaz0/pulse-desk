@@ -12,6 +12,7 @@ afterEach(() => vi.restoreAllMocks());
 const ZERO_SLA = {
   none: 0,
   met: 0,
+  paused: 0,
   on_track: 0,
   at_risk: 0,
   first_response_breached: 0,
@@ -30,7 +31,8 @@ const SUMMARY: DashboardSummary = {
   sla: {
     active: {
       ...ZERO_SLA,
-      on_track: 5,
+      on_track: 4,
+      paused: 1,
       at_risk: 2,
       first_response_breached: 1,
       resolution_breached: 1,
@@ -159,10 +161,12 @@ describe('live dashboard', () => {
       '1 ticket, 10%',
       '1 ticket, 10%',
       '2 tickets, 20%',
-      '5 tickets, 50%',
+      '4 tickets, 40%',
+      '1 ticket, 10%',
       '0 tickets, 0%',
       '1 ticket, 10%',
     ]);
+    expect(within(sla).getByText('SLA paused', { selector: 'dt' })).toBeInTheDocument();
     expect(within(sla).getByText('Resolution breached', { selector: 'dt' })).toBeInTheDocument();
 
     // Tickets needing attention link to the ticket.

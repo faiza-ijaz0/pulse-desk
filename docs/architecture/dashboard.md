@@ -34,6 +34,7 @@ session, never from the request. Query strings and headers such as `?organizatio
     "active": {
       "none": 1,
       "met": 0,
+      "paused": 0, // resolution paused while PENDING, nothing else running (M8)
       "on_track": 5,
       "at_risk": 2,
       "first_response_breached": 1,
@@ -106,7 +107,7 @@ is the API's clock (`generatedAt`).
 | **Active** (`tickets.active`)              | `OPEN` + `PENDING` + `ON_HOLD`.                                                                                                                                                                                                                           |
 | **Awaiting first response**                | Active tickets with `firstRespondedAt IS NULL`: no public agent reply yet (internal notes never set it). It is exactly the running first-response SLA clock. Pending tickets are included, because the clock doesn't pause.                               |
 | **Unassigned**                             | Active tickets with no assignee (`organization` scope only).                                                                                                                                                                                              |
-| **SLA health** (`sla.active`)              | Every active ticket by its **overall** SLA state at `generatedAt`, the same classification as the inbox badges (`evaluateSla` in `packages/shared/src/sla.ts`). The six counts always add up to `tickets.active`.                                         |
+| **SLA health** (`sla.active`)              | Every active ticket by its **overall** SLA state at `generatedAt`, the same classification as the inbox badges (`evaluateSla` in `packages/shared/src/sla.ts`). The seven counts always add up to `tickets.active`.                                       |
 | **Needs attention** (`sla.attention`)      | Up to 5 active tickets that are breached or at risk. Breaches come first (most overdue first), then at-risk tickets (soonest due first). `target` is the breached target, or for an at-risk ticket the at-risk target due first; `dueAt` is its due date. |
 | **Avg. first response**                    | Mean of `firstRespondedAt − createdAt` over tickets whose first public reply was sent in the last 30 days (`windowStart ≤ firstRespondedAt ≤ now`). `count` is the sample size; `averageSeconds` is `null` (never `0`) when there is none.                |
 | **Avg. resolution time**                   | Mean of `solvedAt − createdAt` over tickets that are now `SOLVED` or `CLOSED` and were solved in the last 30 days. A reopened ticket has no `solvedAt` until solved again, so it counts from its latest solve. Closing keeps `solvedAt`.                  |
@@ -137,9 +138,14 @@ transaction with five statements, regardless of how many members or tickets ther
 - a recorded breach first;
 - then a missing due date (`none`);
 - then a stopped clock (`met` at or before the due date);
+- then, for the resolution clock of a `PENDING` ticket with `slaPausedAt` set, the clock read
+  at the pause start: `breached` if it was already overdue then, otherwise `paused` (M8);
 - then past due (`breached` one millisecond after it);
 - then at risk once no more than `SLA_AT_RISK_REMAINING_FRACTION` (25 %) of the window from
-  creation to the due date is left.
+  creation to the due date, minus finished pauses (`slaPausedMs`), is left.
+
+The overall state then takes a resolution breach first, a first-response breach, at risk, on
+track, paused, met, none: a first reply still owed keeps a paused ticket "on track".
 
 `now` is bound through `utcTimestamp()` (`apps/api/src/lib/sql-time.ts`), the same helper the
 breach sweep uses. The columns are `timestamp(3)` and `EXTRACT(EPOCH …)` is exact numeric, so

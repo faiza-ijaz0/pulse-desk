@@ -67,6 +67,12 @@ enum TicketEventActorType {
   SYSTEM
 }
 
+// Whether the resolution SLA pause (M8) is in effect: see SlaPauseGate.
+enum SlaPauseGateState {
+  DORMANT
+  ACTIVE
+}
+
 // ───────────────────────── Global (not tenant-scoped) ─────────────────────────
 
 model User {
@@ -103,6 +109,20 @@ model Session {
 
   @@index([userId])
   @@index([expiresAt])
+}
+
+// The resolution SLA pause gate (M9): exactly one row (id = 1). While DORMANT no ticket carries
+// a pause start; while ACTIVE every PENDING ticket does. Only the gate's activation and
+// deactivation change it (apps/api/src/modules/sla/sla-pause-gate.*); it is read with raw SQL.
+// "SlaPauseGate_singleton_check" and "SlaPauseGate_contract_version_check" are created by hand
+// in its migration. See docs/architecture/data-model.md ("SLA pause gate").
+model SlaPauseGate {
+  id              Int               @id @db.SmallInt
+  state           SlaPauseGateState
+  contractVersion Int
+  activatedAt     DateTime?
+  deactivatedAt   DateTime?
+  updatedAt       DateTime          @default(now())
 }
 
 model Organization {
@@ -279,6 +299,12 @@ model Ticket {
   // a breach stays history even if the due date later moves out.
   firstResponseBreachedAt DateTime?
   resolutionBreachedAt    DateTime?
+  // The resolution clock pauses while a ticket is PENDING (waiting on the customer):
+  // `slaPausedAt` is when the current pause began (only ever set while PENDING), and
+  // `slaPausedMs` the total of all finished pauses in milliseconds. Both checked by
+  // "Ticket_sla_pause_check" (created by hand in a migration). See evaluateSla.
+  slaPausedAt             DateTime?
+  slaPausedMs             BigInt    @default(0)
   createdAt               DateTime  @default(now())
   updatedAt               DateTime  @updatedAt
 

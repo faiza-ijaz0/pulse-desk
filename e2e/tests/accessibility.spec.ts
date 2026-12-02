@@ -11,6 +11,8 @@ const PAGES = [
   { path: '/sla', heading: 'SLA policies' },
   { path: '/settings', heading: 'Settings' },
   { path: '/analytics', heading: 'Analytics' },
+  { path: '/account', heading: 'Account' },
+  { path: '/audit-log', heading: 'Audit log' },
 ];
 
 for (const theme of ['light', 'dark'] as const) {

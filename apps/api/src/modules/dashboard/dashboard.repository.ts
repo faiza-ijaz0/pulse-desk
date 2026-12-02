@@ -70,27 +70,40 @@ function scope({ organizationId, assigneeUserId }: DashboardFilter): Prisma.Sql 
 /**
  * One SLA target's state at `now`, mirroring `evaluateTarget` in packages/shared/src/sla.ts
  * branch for branch: a recorded breach first, then no due date, then a stopped clock (met at
- * or before the due date), then past due (breached one millisecond later), then the at-risk
- * share of the window from creation to the due date. The columns are `timestamp(3)`, so the
- * comparisons are as exact as the JavaScript ones; `EXTRACT(EPOCH …)` returns exact numerics.
- * The integration suite checks this against `evaluateSla` ticket by ticket.
+ * or before the due date), then — for the paused resolution clock of a PENDING ticket — read
+ * at the pause start (breached if already overdue then, else paused), then past due (breached
+ * one millisecond later), then the at-risk share of the target's own window (creation to due
+ * date, minus finished pauses). The columns are `timestamp(3)`, so the comparisons are as exact
+ * as the JavaScript ones; `EXTRACT(EPOCH …)` returns exact numerics. The integration suite
+ * checks this against `evaluateSla` ticket by ticket.
  */
 function targetState(
   dueAt: Prisma.Sql,
   stoppedAt: Prisma.Sql | null,
   breachedAt: Prisma.Sql,
   now: Prisma.Sql,
+  pause: { pausedAt: Prisma.Sql; pausedMs: Prisma.Sql } | null,
 ): Prisma.Sql {
   const stopped = stoppedAt
     ? Prisma.sql`WHEN ${stoppedAt} IS NOT NULL THEN CASE WHEN ${stoppedAt} <= ${dueAt} THEN 'met' ELSE 'breached' END`
     : Prisma.empty;
+  // Only resolution pauses, and only while PENDING (isResolutionPaused in sla.ts).
+  const paused = pause
+    ? Prisma.sql`
+      WHEN t."status" = 'PENDING' AND ${pause.pausedAt} IS NOT NULL AND ${dueAt} < ${pause.pausedAt}
+        THEN 'breached'
+      WHEN t."status" = 'PENDING' AND ${pause.pausedAt} IS NOT NULL THEN 'paused'`
+    : Prisma.empty;
+  const pausedSeconds = pause ? Prisma.sql`${pause.pausedMs}::numeric / 1000` : Prisma.sql`0`;
   return Prisma.sql`CASE
       WHEN ${breachedAt} IS NOT NULL THEN 'breached'
       WHEN ${dueAt} IS NULL THEN 'none'
       ${stopped}
+      ${paused}
       WHEN ${dueAt} < ${now} THEN 'breached'
       WHEN EXTRACT(EPOCH FROM ${dueAt} - ${now})
-        <= EXTRACT(EPOCH FROM ${dueAt} - t."createdAt") * ${SLA_AT_RISK_REMAINING_FRACTION}::numeric
+        <= (EXTRACT(EPOCH FROM ${dueAt} - t."createdAt") - ${pausedSeconds})
+           * ${SLA_AT_RISK_REMAINING_FRACTION}::numeric
         THEN 'at_risk'
       ELSE 'on_track'
     END`;
@@ -98,8 +111,9 @@ function targetState(
 
 /**
  * Active tickets in scope with their per-target and overall SLA state (`overallStatus` in
- * sla.ts: a resolution breach first, then a first-response breach, at risk, on track, met,
- * none). Active tickets never have a stopped resolution clock, so that branch is omitted.
+ * sla.ts: a resolution breach first, then a first-response breach, at risk, on track, paused,
+ * met, none — so a first reply still owed keeps a paused ticket "on track"). Active tickets
+ * never have a stopped resolution clock, so that branch is omitted.
  */
 function classifiedActiveTickets(filter: DashboardFilter, now: Date): Prisma.Sql {
   const at = utc(now);
@@ -108,12 +122,14 @@ function classifiedActiveTickets(filter: DashboardFilter, now: Date): Prisma.Sql
     Prisma.sql`t."firstRespondedAt"`,
     Prisma.sql`t."firstResponseBreachedAt"`,
     at,
+    null, // first response never pauses
   );
   const resolution = targetState(
     Prisma.sql`t."resolutionDueAt"`,
     null,
     Prisma.sql`t."resolutionBreachedAt"`,
     at,
+    { pausedAt: Prisma.sql`t."slaPausedAt"`, pausedMs: Prisma.sql`t."slaPausedMs"` },
   );
   return Prisma.sql`
     WITH targets AS (
@@ -130,6 +146,7 @@ function classifiedActiveTickets(filter: DashboardFilter, now: Date): Prisma.Sql
           WHEN fr = 'breached' THEN 'first_response_breached'
           WHEN 'at_risk' IN (fr, res) THEN 'at_risk'
           WHEN 'on_track' IN (fr, res) THEN 'on_track'
+          WHEN 'paused' IN (fr, res) THEN 'paused'
           WHEN 'met' IN (fr, res) THEN 'met'
           ELSE 'none'
         END AS sla
@@ -176,6 +193,7 @@ export function createDashboardRepository(db: Database) {
                    (count(*) FILTER (WHERE "firstRespondedAt" IS NULL))::int AS "awaitingFirstResponse",
                    (count(*) FILTER (WHERE sla = 'none'))::int AS "none",
                    (count(*) FILTER (WHERE sla = 'met'))::int AS "met",
+                   (count(*) FILTER (WHERE sla = 'paused'))::int AS "paused",
                    (count(*) FILTER (WHERE sla = 'on_track'))::int AS "on_track",
                    (count(*) FILTER (WHERE sla = 'at_risk'))::int AS "at_risk",
                    (count(*) FILTER (WHERE sla = 'first_response_breached'))::int AS "first_response_breached",

@@ -4,6 +4,7 @@ import { assertSafeTestDatabase } from '@pulsedesk/db/testing';
 import request from 'supertest';
 import { createApiRouter } from '../../src/api-router.ts';
 import { createApp } from '../../src/app.ts';
+import type { Clock } from '../../src/lib/clock.ts';
 import { createLogger } from '../../src/lib/logger.ts';
 import { hashPassword } from '../../src/modules/auth/password.ts';
 import { WEB_ORIGIN, captureLogs, testEnv } from '../helpers.ts';
@@ -26,18 +27,23 @@ export function createTestDb(): Database {
 
 /**
  * The production composition (createApp + createApiRouter) against real PostgreSQL. The auth
- * rate limit is raised unless a test sets it, because every supertest request comes from
+ * and account rate limits are raised unless a test sets them, because every supertest request comes from
  * one IP; the dedicated rate-limit tests lower it again.
  */
-export function buildIntegrationApp(db: Database, env: Record<string, string> = {}) {
+export function buildIntegrationApp(
+  db: Database,
+  env: Record<string, string> = {},
+  // One API instance's clock; the M9 gate tests run two "instances" with different clocks.
+  clock: Clock = { now: () => new Date() },
+) {
   const parsed = testEnv({
     DATABASE_URL: testDatabaseUrl(),
     RATE_LIMIT_AUTH_PER_15_MINUTES: '1000',
+    RATE_LIMIT_ACCOUNT_PER_15_MINUTES: '1000',
     ...env,
   });
   const logs = captureLogs();
   const logger = createLogger({ level: 'info', version: 'test', destination: logs.stream });
-  const clock = { now: () => new Date() };
   const app = createApp({
     env: parsed,
     logger,

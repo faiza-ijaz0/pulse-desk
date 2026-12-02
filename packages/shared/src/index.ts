@@ -1,4 +1,6 @@
+export * from './account.ts';
 export * from './analytics.ts';
+export * from './audit-log.ts';
 export * from './auth.ts';
 export * from './cursor.ts';
 export * from './customers.ts';
@@ -13,6 +15,7 @@ export * from './search.ts';
 export * from './sla-policies.ts';
 export * from './sla-status.ts';
 export * from './sla.ts';
+export * from './sla-pause.ts';
 export * from './tags.ts';
 export * from './teams.ts';
 export * from './ticket-lifecycle.ts';

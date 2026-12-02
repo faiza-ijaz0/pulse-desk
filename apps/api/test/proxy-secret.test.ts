@@ -51,6 +51,7 @@ describe('proxy secret enforcement', () => {
         { method: 'get', path: '/api/v1/organization' },
         { method: 'patch', path: '/api/v1/organization' },
         { method: 'get', path: '/api/v1/members' },
+        { method: 'get', path: '/api/v1/audit-log' },
       ]),
     );
     expect(API_ROUTES.length).toBeGreaterThanOrEqual(10);

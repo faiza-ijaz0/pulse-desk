@@ -77,6 +77,9 @@ export const envSchema = z
 
     RATE_LIMIT_GLOBAL_PER_MINUTE: positiveInt.default(300),
     RATE_LIMIT_AUTH_PER_15_MINUTES: positiveInt.default(10),
+    // Account self-service writes (profile, session revocation): every attempt, counted per
+    // signed-in user and per client IP.
+    RATE_LIMIT_ACCOUNT_PER_15_MINUTES: positiveInt.default(30),
     SHUTDOWN_TIMEOUT_MS: positiveInt.default(10_000),
 
     // SLA breach sweep (modules/sla). It runs inside this API process, which assumes a single
@@ -89,6 +92,12 @@ export const envSchema = z
     // off; it never runs when NODE_ENV=test. Each organization sets its own delay.
     AUTO_CLOSE_SWEEP_INTERVAL_SECONDS: z.coerce.number().int().min(0).max(3600).default(300),
     AUTO_CLOSE_BATCH_SIZE: positiveInt.max(1000).default(100),
+
+    // The SLA pause gate (M9; docs/architecture/data-model.md, "SLA pause gate"): an action run
+    // once at startup, before the server listens. `none` (default) changes nothing; `activate`
+    // and `deactivate` are idempotent, so leaving one set across restarts is safe. Activate only
+    // once every running API instance is gate-aware (docs/deployment.md).
+    SLA_PAUSE_GATE_ACTION: z.enum(['none', 'activate', 'deactivate']).default('none'),
   })
   .superRefine((env, ctx) => {
     if (env.NODE_ENV !== 'development' && env.SESSION_SECRET === PLACEHOLDER_SESSION_SECRET) {

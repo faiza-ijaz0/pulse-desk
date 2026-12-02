@@ -98,6 +98,11 @@ export type ActiveSession = AuthSession & {
 
 const SessionContext = createContext<ActiveSession | null>(null);
 
+/** The signed-in user, with or without an active organization. */
+export type SignedInUser = AuthSession['user'];
+
+const SignedInUserContext = createContext<SignedInUser | null>(null);
+
 export function SessionProvider({
   session,
   children,
@@ -105,7 +110,35 @@ export function SessionProvider({
   session: ActiveSession;
   children: ReactNode;
 }) {
-  return <SessionContext value={session}>{children}</SessionContext>;
+  return (
+    <SignedInUserContext value={session.user}>
+      <SessionContext value={session}>{children}</SessionContext>
+    </SignedInUserContext>
+  );
+}
+
+/**
+ * Provides only the signed-in user, for pages that need no organization (the account page,
+ * reachable even when the user belongs to none). `useActiveSession()` stays unavailable here.
+ */
+export function SignedInUserProvider({
+  user,
+  children,
+}: {
+  user: SignedInUser;
+  children: ReactNode;
+}) {
+  return <SignedInUserContext value={user}>{children}</SignedInUserContext>;
+}
+
+/**
+ * The signed-in user, inside the app shell or the organization-free account layout. For pages
+ * that work without an active organization; anything tenant-scoped uses useActiveSession().
+ */
+export function useSignedInUser(): SignedInUser {
+  const user = use(SignedInUserContext);
+  if (!user) throw new Error('useSignedInUser() must be used inside RequireAuth');
+  return user;
 }
 
 /** For components rendered inside the authenticated app shell. */

@@ -321,6 +321,12 @@ export const ticketSummarySchema = z.object({
   /** When a breach was recorded; once set, the target stays breached (see `evaluateSla`). */
   firstResponseBreachedAt: timestamp.nullable(),
   resolutionBreachedAt: timestamp.nullable(),
+  /**
+   * When the resolution SLA's current pause began: set only while the ticket is PENDING (its
+   * resolution then reads `paused`, the remaining time frozen at this moment). The accumulated
+   * pause total stays on the server.
+   */
+  slaPausedAt: timestamp.nullable(),
   /** `evaluateSla` at response time, so the API, web app and breach sweep agree. */
   sla: slaEvaluationSchema,
   createdAt: timestamp,

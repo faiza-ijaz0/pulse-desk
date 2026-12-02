@@ -284,6 +284,23 @@ parallel), and release only if all pass:
   `prisma migrate resolve --rolled-back <name>`, then `db:deploy` again, or restore the backup
   branch.
 
+> **SLA pause gate (M9).** The M8 migration `20261110000000_sla_pause_while_pending` is kept
+> exactly as written, and `20261130000000_sla_pause_gate` follows it. On a database that still
+> has pre-M8 data, the M8 migration stamps `PENDING` tickets with the **database** clock and adds
+> `Ticket_sla_pause_check`: while the previous API is still serving, its attempts to move such a
+> ticket out of `PENDING` fail (500, nothing corrupted). **Apply these two migrations with the
+> API stopped** (or accept those failures until the new API is up). The gate migration changes
+> no ticket: it infers `ACTIVE` if any ticket already has a pause start, otherwise `DORMANT`.
+> Turning pausing on is then a **second step**, once only gate-aware API instances run: set
+> `SLA_PAUSE_GATE_ACTION=activate` and restart. Activation briefly locks the Ticket table
+> (ticket writes wait; reads continue), stamps `PENDING` tickets with the API's own clock, and
+> completes before the API listens. Its outcome is logged; after a failure the API reads the gate
+> back and logs whether the change committed (`committed`, `not_committed`, `not_attempted`, or
+> `unknown` if the database is unreachable: then run it again). Each API instance uses its own clock,
+> so pause credit across overlapping instances is exact only to within their clock offset
+> (docs/architecture/data-model.md, "SLA pause gate"). **Before rolling back to an API older
+> than M8**, deactivate the gate and confirm it: see "Rollback" below.
+
 From a trusted machine with this repository checked out at the commit being released:
 
 ```sh
@@ -408,9 +425,10 @@ requires the proxy secret anyway.
 | `SLA_SWEEP_BATCH_SIZE`              | Optional. Default **`100`** (1–1000): tickets per batch; a run reads at most 10 batches per SLA target and leaves the rest for the next run.                                                                                                |
 | `AUTO_CLOSE_SWEEP_INTERVAL_SECONDS` | Optional. Default **`300`**: how often the API closes quiet solved tickets for organizations with auto-close on (0–3600; `0` turns it off). Same lifecycle as the SLA sweep; never runs with `NODE_ENV=test`.                               |
 | `AUTO_CLOSE_BATCH_SIZE`             | Optional. Default **`100`** (1–1000): tickets per batch; a run reads at most 10 batches.                                                                                                                                                    |
+| `SLA_PAUSE_GATE_ACTION`             | Optional. Default **`none`**. `activate` or `deactivate` runs once at startup, before the server listens (see "SLA pause gate" below). Idempotent. Leave `none` until the gate-aware release is the only one running.                       |
 
-`SESSION_IDLE_TIMEOUT_MINUTES`, `SESSION_ABSOLUTE_TIMEOUT_DAYS` and
-`RATE_LIMIT_AUTH_PER_15_MINUTES` are also optional; their defaults are in `.env.example`. The API validates every variable at startup and
+`SESSION_IDLE_TIMEOUT_MINUTES`, `SESSION_ABSOLUTE_TIMEOUT_DAYS`,
+`RATE_LIMIT_AUTH_PER_15_MINUTES` and `RATE_LIMIT_ACCOUNT_PER_15_MINUTES` are also optional; their defaults are in `.env.example`. The API validates every variable at startup and
 exits with a list of problems if any rule fails. It never prints the values.
 
 `TRUST_PROXY_HOPS` decides which `X-Forwarded-For` entry becomes the client IP for rate
@@ -651,7 +669,11 @@ curl -sI "$WEB/api/v1/auth/session"   # API: default-src 'none' from helmet, not
 ## Rollback
 
 - **Prefer rolling the applications back and leaving the database as it is.** Migrations are
-  additive, so the previous API version keeps working on the newer schema.
+  additive, so the previous API version keeps working on the newer schema, with one exception:
+  the SLA pause data from M8. A pre-M8 API can't work with tickets that carry a pause start, so
+  **an SLA pause gate that is `ACTIVE` must be deactivated, and that confirmed, before rolling
+  back to an API older than M8** (below). Rolling back between gate-aware versions (M9 or
+  later) needs no such step.
 - **Order:** roll back the web app first (Vercel: promote the previous deployment), then the
   API (Render: roll back to the previous deploy). The new web app validates the new API's
   responses strictly, so it can't run against an older API. Then repeat checks 2 and 4.
@@ -660,8 +682,83 @@ curl -sI "$WEB/api/v1/auth/session"   # API: default-src 'none' from helmet, not
   migrated database stays as it is.
 - **Database:** Prisma has no down-migrations. Fix forward where possible. As a last resort,
   restore from the backup branch made before migrating (writes made since are lost), or undo
-  a migration by hand following the steps in its header comment, in reverse order, which
-  also means removing its row from `_prisma_migrations`.
+  a migration by hand following its steps (in its header comment, or below for M8 and M9), in
+  reverse order, which also means removing its row from `_prisma_migrations`.
+
+### Rolling back past the SLA pause (M8 and M9)
+
+**Why.** While the gate is `ACTIVE`, every `PENDING` ticket carries a pause start
+(`"slaPausedAt"`), and `Ticket_sla_pause_check` only allows one on a `PENDING` ticket. A pre-M8
+API doesn't know the column: when it moves such a ticket out of `PENDING` (to Open, On hold or
+Solved), the CHECK rejects the update and the request fails with a 500. A pre-M8 web app also
+doesn't know the `paused` SLA state, which the API reports for those tickets. The gate can be
+`ACTIVE` even if nobody activated it: the gate migration infers `ACTIVE` when the M8 migration's
+backfill stamped tickets that were already `PENDING`. **Check the gate's state; don't assume it.**
+
+Deactivation ends every running pause at one instant (banked into `"slaPausedMs"`, due dates moved
+out as when a ticket leaves `PENDING`) and leaves no pause start anywhere (invariant I2, re-checked
+before it commits). After that, a pre-M8 API works normally on the M8/M9 schema: it never sees a
+pause start, the extra columns have defaults, and the CHECK always holds.
+
+**Steps, in this order:**
+
+1. **Deactivate on the current, gate-aware API.** Set `SLA_PAUSE_GATE_ACTION=deactivate` on
+   Render and restart (or redeploy) the current API, not the old one: only gate-aware code can
+   run the action. It runs before the API listens.
+2. **Confirm from the API's log** that this start logged `SLA pause gate deactivate: deactivated`
+   (pauses ended now) or `SLA pause gate deactivate: noop` with `already_dormant`.
+   - `SLA pause gate deactivate: refused` (for example a gate row that is missing or on another
+     contract, or pause starts under a `DORMANT` gate; the line lists the `violations`):
+     **stop**. Nothing was changed; resolve the named violation first
+     (docs/architecture/data-model.md, "SLA pause gate").
+   - An error line starting `SLA pause gate deactivate` with `committed: "committed"` ("reported
+     an error, but its change is committed"): it did deactivate; continue to step 3. With
+     `"not_committed"`, `"not_attempted"` or `"unknown"`: **stop**, fix the cause (often a lock
+     timeout behind a long ticket write or seed) and restart again; the action is idempotent.
+3. **Confirm in the database**, read-only, on the same database the API uses:
+
+   ```sql
+   SELECT "state" FROM "SlaPauseGate" WHERE "id" = 1;                   -- DORMANT
+   SELECT count(*) FROM "Ticket" WHERE "slaPausedAt" IS NOT NULL;       -- 0
+   ```
+
+   Don't roll back until both hold.
+
+4. **Roll back as usual:** the web app first, then the API (above), then checks 2 and 4. Then set
+   `SLA_PAUSE_GATE_ACTION` to `none`: the pre-M8 API ignores it, but a later roll-forward would
+   otherwise start with `deactivate` again.
+5. **Rolling forward again:** deploy the gate-aware API with `SLA_PAUSE_GATE_ACTION=none` (the gate
+   stays `DORMANT`), then turn pausing back on as a second step with `activate` (above).
+   Tickets that were `PENDING` meanwhile start pausing at activation, with no credit for the
+   time before it.
+
+Only ever roll back to a gate-aware API (M9 or later) or a pre-M8 one. A build with M8's pausing
+but without the gate was never released: it would write pause starts while the gate is
+`DORMANT`.
+
+**Undoing the migrations by hand** (last resort; normally leave the schema in place, since a
+pre-M8 API works on it after the steps above). Only after steps 1–4, with no gate-aware API
+running (one would refuse every status change with a 503 once the gate is gone), in this order,
+in one transaction:
+
+```sql
+-- 20261130000000_sla_pause_gate (M9)
+DROP TABLE "SlaPauseGate";
+DROP TYPE "SlaPauseGateState";
+DELETE FROM "_prisma_migrations" WHERE "migration_name" = '20261130000000_sla_pause_gate';
+
+-- 20261110000000_sla_pause_while_pending (M8), only after M9 is undone
+ALTER TABLE "Ticket" DROP CONSTRAINT "Ticket_sla_pause_check";
+ALTER TABLE "Ticket" DROP COLUMN "slaPausedAt", DROP COLUMN "slaPausedMs";
+DELETE FROM "_prisma_migrations"
+ WHERE "migration_name" = '20261110000000_sla_pause_while_pending';
+```
+
+Undoing M8 discards the banked pause totals; due dates already pushed out by finished pauses keep
+their values. If M8 is applied again later, its backfill stamps the tickets that are `PENDING`
+then with the database clock. The M9 migration's own header comment gives only the `DROP`
+statements and says the code then refuses "ticket status changes"; the steps above are the
+complete procedure. The applied migration files themselves are never edited.
 
 ## What was verified locally
 

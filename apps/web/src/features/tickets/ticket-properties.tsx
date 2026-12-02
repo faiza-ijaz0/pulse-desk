@@ -376,6 +376,11 @@ export function TicketProperties({ ticket }: { ticket: TicketSummary }) {
           <Property label="Resolution due">
             {() => <DueDate iso={ticket.resolutionDueAt} state={ticket.sla.resolution} />}
           </Property>
+          {/* Only while the resolution clock reads paused: a pause that began after the due
+              date doesn't stop a breach, so its start isn't shown as if it mattered. */}
+          {ticket.sla.resolution === 'paused' && ticket.slaPausedAt && (
+            <Property label="Paused since">{() => <Timestamp iso={ticket.slaPausedAt} />}</Property>
+          )}
           {ticket.solvedAt && (
             <Property label="Solved">{() => <Timestamp iso={ticket.solvedAt} />}</Property>
           )}

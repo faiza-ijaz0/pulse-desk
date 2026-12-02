@@ -29,6 +29,8 @@ function ticket(overrides: Partial<SlaTicketState> = {}): SlaTicketState {
     closedAt: null,
     firstResponseBreachedAt: null,
     resolutionBreachedAt: null,
+    slaPausedAt: null,
+    slaPausedMs: 0,
     ...overrides,
   };
 }

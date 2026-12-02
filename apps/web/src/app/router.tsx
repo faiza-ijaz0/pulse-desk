@@ -89,6 +89,18 @@ export const routes: RouteObject[] = [
         }),
       },
       {
+        path: 'audit-log',
+        lazy: async () => ({
+          Component: (await import('@/features/audit-log/audit-log-page')).AuditLogPage,
+        }),
+      },
+      {
+        path: 'account',
+        lazy: async () => ({
+          Component: (await import('@/features/account/account-page')).AccountPage,
+        }),
+      },
+      {
         path: 'design-system',
         lazy: async () => ({
           Component: (await import('@/pages/design-system-page')).DesignSystemPage,

@@ -1,9 +1,12 @@
+import { hasPermission, type Permission, type Role } from '@pulsedesk/shared';
 import {
   BarChart3,
+  CircleUser,
   Gauge,
   Inbox,
   LayoutDashboard,
   Palette,
+  ScrollText,
   Settings,
   Timer,
   Users,
@@ -26,7 +29,17 @@ export type NavItem = {
   /** Shown on planned pages: what the feature will do. */
   summary: string;
   phase?: string;
+  /**
+   * Hidden from roles without this permission (sidebar, mobile drawer, command palette). Only
+   * a convenience: the API enforces the same permission on every request.
+   */
+  permission?: Permission;
 };
+
+/** Whether a role is offered this item in navigation. */
+export function canSeeNavItem(item: NavItem, role: Role): boolean {
+  return item.permission === undefined || hasPermission(role, item.permission);
+}
 
 export type NavGroup = { label: string; items: NavItem[] };
 
@@ -97,6 +110,15 @@ export const NAV_GROUPS: NavGroup[] = [
         summary: 'Organization profile and the tags used on tickets.',
       },
       {
+        label: 'Audit log',
+        to: '/audit-log',
+        icon: ScrollText,
+        status: 'available',
+        summary:
+          'Who changed what in this organization: members, invitations, teams, tags and settings.',
+        permission: 'audit:read',
+      },
+      {
         label: 'Design system',
         to: '/design-system',
         icon: Palette,
@@ -109,8 +131,22 @@ export const NAV_GROUPS: NavGroup[] = [
 
 export const NAV_ITEMS: NavItem[] = NAV_GROUPS.flatMap((group) => group.items);
 
+/**
+ * The signed-in user's own account. Not in the sidebar, which is about the organization:
+ * it is reached from the account menu and the command palette.
+ */
+export const ACCOUNT_NAV_ITEM: NavItem = {
+  label: 'Account',
+  to: '/account',
+  icon: CircleUser,
+  status: 'available',
+  summary: 'Your profile, password and the devices signed in to your account.',
+};
+
 export function findNavItem(pathname: string): NavItem | undefined {
-  return NAV_ITEMS.find((item) => pathname === item.to || pathname.startsWith(`${item.to}/`));
+  return [...NAV_ITEMS, ACCOUNT_NAV_ITEM].find(
+    (item) => pathname === item.to || pathname.startsWith(`${item.to}/`),
+  );
 }
 
 export const BRAND_ICON: LucideIcon = Gauge;

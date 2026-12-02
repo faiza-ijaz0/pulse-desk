@@ -235,6 +235,18 @@ const AUTH_ROUTES = [
   'post /invitations/preview',
   'post /invitations/accept',
   'post /invitations/register',
+  // The caller's own account, never a tenant's: no role applies. Ownership and cross-user
+  // denial are tested in account.int.test.ts.
+  'patch /account/profile',
+  'post /account/password',
+  'post /account/sessions/revoke-others',
+  'delete /account/sessions/:sessionId',
+  // Organization lifecycle: running these as an allowed role would delete or leave the shared
+  // fixture organization, so their role rules (owners for transfer and delete, any member
+  // for leave), cross-tenant 404s and races are tested in organization-lifecycle.int.test.ts.
+  'post /organization/leave',
+  'post /organization/transfer-ownership',
+  'delete /organization',
 ];
 
 function send(client: Browser, route: WriteRoute, r: Resources) {

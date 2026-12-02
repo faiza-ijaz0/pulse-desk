@@ -243,3 +243,178 @@ describe(`upgrading existing data with ${INVITATIONS_UPGRADE}`, () => {
     }, INVITATIONS_UPGRADE);
   });
 });
+
+// M9: the SLA pause gate, added forward-only after the M8 migration (left exactly as applied).
+const M8_PAUSE = '20261110000000_sla_pause_while_pending';
+const PAUSE_GATE = '20261130000000_sla_pause_gate';
+
+describe(`the SLA pause gate (${PAUSE_GATE})`, () => {
+  const PENDING_TICKET = '88888888-8888-4888-8888-888888888881';
+  const OPEN_TICKET = '88888888-8888-4888-8888-888888888882';
+  const UNSTAMPED_TICKET = '88888888-8888-4888-8888-888888888883';
+
+  async function withTicket(id: string, number: number, status: string, pausedAt = 'NULL') {
+    await client.query(
+      `INSERT INTO "Ticket" (id, "organizationId", number, subject, "customerId", status,
+         ${pausedAt === 'NULL' ? '' : '"slaPausedAt",'} "updatedAt")
+       VALUES ($1, $2, $3, 'Existing', $4, $5::"TicketStatus",
+         ${pausedAt === 'NULL' ? '' : `${pausedAt},`} now())`,
+      [id, ORG, number, CUSTOMER, status],
+    );
+  }
+
+  async function withCustomer() {
+    await client.query(
+      `INSERT INTO "Organization" (id, name, slug, "updatedAt") VALUES ($1, 'Existing', 'existing', now())`,
+      [ORG],
+    );
+    await client.query(
+      `INSERT INTO "Customer" (id, "organizationId", email, "updatedAt") VALUES ($1, $2, 'c@example.com', now())`,
+      [CUSTOMER, ORG],
+    );
+  }
+
+  const gateRow = async () =>
+    (
+      await client.query<Record<string, unknown>>(
+        `SELECT id, state::text AS state, "contractVersion", "activatedAt", "deactivatedAt"
+           FROM "SlaPauseGate"`,
+      )
+    ).rows;
+
+  const pauseStarts = async () =>
+    (
+      await client.query<Record<string, unknown>>(
+        `SELECT id, status::text AS status, "slaPausedAt" IS NOT NULL AS paused FROM "Ticket" ORDER BY id`,
+      )
+    ).rows;
+
+  it('pre-M8 data: the M8 backfill stamps PENDING tickets, so the gate is inferred ACTIVE', async () => {
+    await inThrowawaySchema(async () => {
+      await withCustomer();
+      await withTicket(PENDING_TICKET, 1, 'PENDING');
+      await withTicket(OPEN_TICKET, 2, 'OPEN');
+
+      await client.query(migrationSql(M8_PAUSE));
+      await client.query(migrationSql(PAUSE_GATE));
+
+      expect(await gateRow()).toEqual([
+        { id: 1, state: 'ACTIVE', contractVersion: 1, activatedAt: null, deactivatedAt: null },
+      ]);
+      expect(await pauseStarts()).toEqual([
+        { id: PENDING_TICKET, status: 'PENDING', paused: true },
+        { id: OPEN_TICKET, status: 'OPEN', paused: false },
+      ]);
+    }, M8_PAUSE);
+  });
+
+  it('an empty database starts DORMANT', async () => {
+    await inThrowawaySchema(async () => {
+      await client.query(migrationSql(PAUSE_GATE));
+      expect(await gateRow()).toEqual([
+        { id: 1, state: 'DORMANT', contractVersion: 1, activatedAt: null, deactivatedAt: null },
+      ]);
+    }, PAUSE_GATE);
+  });
+
+  it('after M8, with no pause start anywhere: DORMANT, and no ticket is changed', async () => {
+    await inThrowawaySchema(async () => {
+      await withCustomer();
+      await withTicket(UNSTAMPED_TICKET, 1, 'PENDING');
+      await client.query(migrationSql(PAUSE_GATE));
+      expect((await gateRow())[0]).toMatchObject({ state: 'DORMANT' });
+      expect(await pauseStarts()).toEqual([
+        { id: UNSTAMPED_TICKET, status: 'PENDING', paused: false },
+      ]);
+    }, PAUSE_GATE);
+  });
+
+  it('after M8, with pause starts: ACTIVE; an unstamped PENDING ticket is reported, never repaired', async () => {
+    await inThrowawaySchema(async () => {
+      await withCustomer();
+      await withTicket(PENDING_TICKET, 1, 'PENDING', `now() - interval '1 hour'`);
+      await withTicket(UNSTAMPED_TICKET, 2, 'PENDING');
+      const notices: string[] = [];
+      const onNotice = (notice: { message?: string | undefined }) => {
+        notices.push(notice.message ?? '');
+      };
+      client.on('notice', onNotice);
+      try {
+        await client.query(migrationSql(PAUSE_GATE));
+      } finally {
+        client.off('notice', onNotice);
+      }
+      expect((await gateRow())[0]).toMatchObject({ state: 'ACTIVE' });
+      expect(await pauseStarts()).toEqual([
+        { id: PENDING_TICKET, status: 'PENDING', paused: true },
+        { id: UNSTAMPED_TICKET, status: 'PENDING', paused: false },
+      ]);
+      expect(notices.some((n) => n.includes('1 PENDING tickets have no pause start'))).toBe(true);
+    }, PAUSE_GATE);
+  });
+
+  it('allows exactly one gate row', async () => {
+    await inThrowawaySchema(async () => {
+      await client.query(migrationSql(PAUSE_GATE));
+      await expect(
+        client.query(
+          `INSERT INTO "SlaPauseGate" (id, state, "contractVersion") VALUES (2, 'DORMANT', 1)`,
+        ),
+      ).rejects.toThrow(/SlaPauseGate_singleton_check/);
+    }, PAUSE_GATE);
+  });
+
+  it('allows only contract version 1', async () => {
+    await inThrowawaySchema(async () => {
+      await client.query(migrationSql(PAUSE_GATE));
+      await expect(
+        client.query(`UPDATE "SlaPauseGate" SET "contractVersion" = 2 WHERE id = 1`),
+      ).rejects.toThrow(/SlaPauseGate_contract_version_check/);
+    }, PAUSE_GATE);
+  });
+});
+
+// Outside any test transaction, as `prisma migrate deploy` sends it: the whole script is one
+// simple-protocol query, which PostgreSQL runs as one implicit transaction. A failure part-way
+// (here: the gate migration's marker validation) must leave nothing behind. A dedicated
+// connection and schema, dropped afterwards.
+describe(`${PAUSE_GATE} applied as one implicit transaction`, () => {
+  it('rolls the whole migration back when its validation fails part-way', async () => {
+    const own = new pg.Client({ connectionString: testDatabaseUrl() });
+    await own.connect();
+    const schema = `migration_atomic_${randomUUID().replaceAll('-', '')}`;
+    try {
+      await own.query(`CREATE SCHEMA "${schema}"`);
+      await own.query(`SET search_path TO "${schema}"`);
+      for (const name of earlierThan(PAUSE_GATE)) await own.query(migrationSql(name));
+      // Break I1 on purpose, which the M8 CHECK would otherwise prevent.
+      await own.query(`ALTER TABLE "Ticket" DROP CONSTRAINT "Ticket_sla_pause_check"`);
+      await own.query(
+        `INSERT INTO "Organization" (id, name, slug, "updatedAt") VALUES ($1, 'Existing', 'existing', now())`,
+        [ORG],
+      );
+      await own.query(
+        `INSERT INTO "Customer" (id, "organizationId", email, "updatedAt") VALUES ($1, $2, 'c@example.com', now())`,
+        [CUSTOMER, ORG],
+      );
+      await own.query(
+        `INSERT INTO "Ticket" (id, "organizationId", number, subject, "customerId", status, "slaPausedAt", "updatedAt")
+         VALUES ($1, $2, 1, 'Broken', $3, 'OPEN', now(), now())`,
+        [TICKET, ORG, CUSTOMER],
+      );
+
+      await expect(own.query(migrationSql(PAUSE_GATE))).rejects.toThrow(
+        /break Ticket_sla_pause_check/,
+      );
+
+      // The enum and table created before the failing statement were rolled back with it.
+      const left = await own.query(
+        `SELECT to_regclass('"SlaPauseGate"') AS "table", to_regtype('"SlaPauseGateState"') AS "type"`,
+      );
+      expect(left.rows).toEqual([{ table: null, type: null }]);
+    } finally {
+      await own.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+      await own.end();
+    }
+  });
+});

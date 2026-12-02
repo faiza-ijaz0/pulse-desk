@@ -121,8 +121,12 @@ export function createAuthRepository(db: Database) {
       });
     },
 
-    touchSession(sessionId: string, now: Date) {
-      return db.session.update({ where: { id: sessionId }, data: { lastSeenAt: now } });
+    /** Records activity; a session revoked since it was read is left untouched. */
+    async touchSession(sessionId: string, now: Date): Promise<void> {
+      await db.session.updateMany({
+        where: { id: sessionId, revokedAt: null },
+        data: { lastSeenAt: now },
+      });
     },
 
     /** Idempotent: revoking an already-revoked or unknown session changes nothing. */
@@ -136,9 +140,15 @@ export function createAuthRepository(db: Database) {
     /**
      * Session rotation: the old session is revoked and a new token is issued in one
      * transaction, so a pre-existing cookie is never upgraded (session fixation).
+     *
+     * Lock order "User, then sessions" (shared with account session revocation): the user
+     * row is locked FOR KEY SHARE first, so a concurrent "end other sessions" (which holds
+     * it FOR UPDATE) either finishes first and this rotation finds its session revoked, or
+     * waits and then sees, and ends, the replacement too. Never both locks the other way.
      */
     rotateSession(oldSessionId: string, replacement: NewSession, now: Date) {
       return db.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT 1 FROM "User" WHERE "id" = ${replacement.userId}::uuid FOR KEY SHARE`;
         const revoked = await tx.session.updateMany({
           where: { id: oldSessionId, revokedAt: null },
           data: { revokedAt: now },

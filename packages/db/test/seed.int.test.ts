@@ -64,3 +64,60 @@ describe('development seed', () => {
     expect(roles).toEqual({ brightwave: 'AGENT', kestrel: 'ADMIN' });
   });
 });
+
+// M9: the seed follows the SLA pause gate and never changes it. A freshly migrated test
+// database starts DORMANT. The gate is set directly here only with no seeded tickets present,
+// so its invariants hold throughout; the file leaves it DORMANT, as it found it.
+describe('development seed and the SLA pause gate', () => {
+  const slugs = SEED_ORGANIZATIONS.map((o) => o.slug);
+
+  async function setGate(state: 'DORMANT' | 'ACTIVE') {
+    await db.organization.deleteMany({ where: { slug: { in: slugs } } });
+    await db.$executeRaw`UPDATE "SlaPauseGate" SET "state" = ${state}::"SlaPauseGateState" WHERE "id" = 1`;
+  }
+
+  async function gateState() {
+    const rows = await db.$queryRaw<{ state: string }[]>`
+      SELECT "state"::text AS "state" FROM "SlaPauseGate" WHERE "id" = 1`;
+    return rows[0]?.state;
+  }
+
+  async function seededTickets() {
+    const orgs = await db.organization.findMany({ where: { slug: { in: slugs } } });
+    const tickets = [];
+    for (const org of orgs) {
+      tickets.push(
+        ...(await db.ticket.findMany({
+          where: { organizationId: org.id },
+          select: { status: true, slaPausedAt: true },
+        })),
+      );
+    }
+    return tickets;
+  }
+
+  afterAll(async () => {
+    await setGate('DORMANT');
+  });
+
+  it('DORMANT: seeds no pause start, and leaves the gate DORMANT', async () => {
+    await setGate('DORMANT');
+    await seedDatabase(db, { passwordHash: 'not-a-real-hash' });
+
+    const tickets = await seededTickets();
+    expect(tickets.some((t) => t.status === 'PENDING')).toBe(true);
+    expect(tickets.every((t) => t.slaPausedAt === null)).toBe(true);
+    expect(await gateState()).toBe('DORMANT');
+  });
+
+  it('ACTIVE: every seeded PENDING ticket carries a pause start, and the gate stays ACTIVE', async () => {
+    await setGate('ACTIVE');
+    await seedDatabase(db, { passwordHash: 'not-a-real-hash' });
+
+    const tickets = await seededTickets();
+    for (const t of tickets) {
+      expect(t.slaPausedAt !== null).toBe(t.status === 'PENDING');
+    }
+    expect(await gateState()).toBe('ACTIVE');
+  });
+});

@@ -60,6 +60,10 @@ Everything listed here is implemented and covered by automated tests.
 - **Accounts and organizations:** sign-up creates an organization (you're its owner, with a
   default SLA policy); sign-in, sign-out, session restore, and switching between
   organizations you belong to.
+- **Account self-service (`/account`):** change your name and password (this device stays
+  signed in), see where you're signed in (browser, IP address, last activity) and sign out
+  one other session or all of them. Available even when you belong to no organization (after
+  leaving or deleting your last one).
 - **Roles:** Owner, Admin and Agent, enforced by the API with a single shared permission map.
 - **Ticket inbox:** per-organization ticket numbers; filters by status, priority, assignee,
   team and tag, kept in the URL; cursor pagination; SLA badges.
@@ -77,6 +81,10 @@ Everything listed here is implemented and covered by automated tests.
   event.
 - **Auto-close:** per-organization setting that closes solved tickets after a quiet period.
 - **Team management:** change roles, remove members, with last-owner protection.
+- **Organization lifecycle (Settings → Danger zone):** any member can leave; owners can
+  transfer ownership to an admin or agent (becoming an admin) and delete the organization
+  with all of its data, confirmed with the current password and, for deletion, the
+  organization's exact name. An organization always keeps an owner.
 - **Invitations:** single-use, expiring invite links for a given email and role, copied by
   the inviter and accepted by an existing or new account; revocable.
 - **Live dashboard:** active tickets, tickets awaiting a first response, SLA health (the
@@ -90,8 +98,10 @@ Everything listed here is implemented and covered by automated tests.
   and per-agent solves, replies and first-reply times. Built from stored ticket history and the
   ticket timeline; nothing is pre-aggregated. Definitions:
   [docs/architecture/analytics.md](docs/architecture/analytics.md).
-- **Audit trail (data only):** sensitive changes write audit-log entries; there is no UI to
-  browse them yet.
+- **Audit log (`/audit-log`, owners and admins):** who changed what (members,
+  invitations, teams, tags, customers, SLA targets and settings), newest first, filtered by
+  category, action, person and dates (kept in the URL), with expandable details. People and
+  items appear by their current names; IP addresses and raw stored data are never shown.
 - **UI:** accessible (WCAG 2.2 AA scans in CI), responsive app shell with a mobile drawer,
   light and dark themes, keyboard shortcuts, loading, empty and error states.
 
@@ -175,12 +185,15 @@ No paid APIs or proprietary hosted services are required to run it.
   `Secure`.
 - **CSRF:** state-changing requests must carry an allowed `Origin`, and bodies must be JSON.
 - **Rate limits:** a global per-IP limit, failed sign-ins limited per IP **and** per email,
-  sign-ups per IP, and failed invitation-link attempts per IP (in-memory store, for a single
-  API instance).
+  sign-ups per IP, failed invitation-link attempts per IP, account changes per IP **and** per
+  user, and failed password changes per IP and per user at the sign-in budget (in-memory
+  store, for a single API instance).
+- **Password change** verifies the current password, then updates the hash and rotates the
+  session in one transaction: the old cookie stops working and this device stays signed in.
 - **Proxy secret:** in production the API only answers requests carrying a shared secret
   that the reverse proxy adds (except `GET /health`).
 
-Not built yet: password reset and change, "sign out other devices", MFA.
+Not built yet: password reset (it needs email delivery) and MFA.
 Details: [docs/architecture/auth-and-sessions.md](docs/architecture/auth-and-sessions.md).
 
 ## Multi-tenancy and authorization
@@ -220,15 +233,49 @@ Details: [docs/architecture/data-model.md](docs/architecture/data-model.md).
 - Due dates are set at creation in **calendar time**. First response is met by the first
   public agent reply; resolution by solving the ticket.
 - Every ticket response includes its **live SLA state**, computed by the same function the
-  sweep uses: `on_track`, `at_risk` (last 25 % of the window), `breached`, `met` or `none`.
+  sweep uses: `on_track`, `at_risk` (last 25 % of the window), `paused` (resolution clock
+  stopped while the ticket is `PENDING`, shown as **SLA paused**), `breached`, `met` or
+  `none`.
 - The **breach sweep** records each breach once (database-enforced), writes a `SYSTEM`
-  timeline event, and is safe to repeat or restart.
+  timeline event, and is safe to repeat or restart. It never breaches a paused resolution.
 - **Auto-close:** each organization can close `SOLVED` tickets automatically after a quiet
   period (default 4 days; on by default for new organizations). Closing writes a `SYSTEM`
   timeline event.
 
-Planned: business-hours calendars, pausing the clock while a ticket is pending, multiple
-policies and breach notifications.
+### Pausing the resolution SLA while pending (M8)
+
+- While a ticket is **`PENDING`** (waiting on the customer), its **resolution** clock stands
+  still, its remaining time frozen at the moment the pause began. **First response never
+  pauses**, and `ON_HOLD` (waiting on someone else) doesn't pause either.
+- Leaving `PENDING` adds the pause to the ticket's total and pushes its resolution due date out
+  by the same amount, unless the target was already missed when the pause began: no pause
+  rescues a breach. Repeated pauses accumulate; concurrent changes count a pause once (it all
+  happens inside the ticket write, under its row lock).
+- A priority change recomputes the resolution due date from the new target plus every finished
+  pause. The dashboard counts paused tickets as `paused`; a ticket still owed a first reply
+  stays `on_track` or `at_risk`.
+- Stored per ticket as `slaPausedAt` (when the current pause began) and `slaPausedMs` (finished
+  pauses), guarded by a database CHECK. Details:
+  [docs/architecture/data-model.md](docs/architecture/data-model.md) ("Ticket lifecycle").
+
+### SLA pause compatibility gate (M9)
+
+- Pausing is switched on and off by a one-row **`SlaPauseGate`** (`DORMANT` or `ACTIVE`), so
+  pause data is only ever written by code that knows about it. A fresh database starts
+  `DORMANT` (no pausing); a database whose M8 migration already paused tickets starts
+  `ACTIVE`. The migration infers this and changes no ticket.
+- The API turns it on or off once at startup with `SLA_PAUSE_GATE_ACTION` (`none` by default,
+  `activate` or `deactivate`; idempotent). Activation stamps every `PENDING` ticket with the
+  API's clock; deactivation ends every running pause at one instant. Both lock the Ticket table
+  briefly and change everything or nothing.
+- Only a ticket **status** change reads the gate. Priority, assignee, team and tag edits keep
+  working whatever its state.
+- Roll out in two steps (deploy the gate-aware API, then activate), and **deactivate before
+  rolling back to an API older than M8**: [docs/deployment.md](docs/deployment.md) ("Rolling
+  back past the SLA pause"). Design and limitations:
+  [docs/architecture/data-model.md](docs/architecture/data-model.md) ("SLA pause gate").
+
+Planned: business-hours calendars, multiple policies and breach notifications.
 
 ## Team management and invitations
 
@@ -249,19 +296,22 @@ policies and breach notifications.
 Application endpoints live under `/api/v1` and exchange JSON; the health probes are served at
 the root (`/health`, `/health/ready`).
 
-| Area           | Endpoints                                                                                                  |
-| -------------- | ---------------------------------------------------------------------------------------------------------- |
-| Health         | `GET /health` (liveness), `GET /health/ready` (database reachable)                                         |
-| Auth           | `POST /auth/register`, `/auth/login`, `/auth/logout`, `/auth/active-organization`; `GET /auth/session`     |
-| Organization   | `GET`, `PATCH /organization` (name, auto-close settings)                                                   |
-| Members        | `GET /members`; `PATCH`, `DELETE /members/:userId`                                                         |
-| Invitations    | `GET`, `POST /invitations`; `DELETE /invitations/:id`; `POST /invitations/preview`, `/accept`, `/register` |
-| Tickets        | `GET`, `POST /tickets`; `GET`, `PATCH /tickets/:number`; `POST /tickets/:number/messages`                  |
-| Customers      | `GET /customers`; `GET`, `PATCH /customers/:customerId`                                                    |
-| Teams and tags | CRUD on `/teams` (plus team members) and `/tags`                                                           |
-| SLA policy     | `GET`, `PUT /sla-policy`                                                                                   |
-| Search         | `GET /search?q=`                                                                                           |
-| Dashboard      | `GET /dashboard` (live metrics; organization scope for owners/admins, own tickets for agents)              |
+| Area           | Endpoints                                                                                                                                                  |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Health         | `GET /health` (liveness), `GET /health/ready` (database reachable)                                                                                         |
+| Auth           | `POST /auth/register`, `/auth/login`, `/auth/logout`, `/auth/active-organization`; `GET /auth/session`                                                     |
+| Account        | `PATCH /account/profile`; `POST /account/password`; `GET /account/sessions`; `DELETE /account/sessions/:sessionId`; `POST /account/sessions/revoke-others` |
+| Organization   | `GET`, `PATCH`, `DELETE /organization`; `POST /organization/leave`, `/organization/transfer-ownership`                                                     |
+| Members        | `GET /members`; `PATCH`, `DELETE /members/:userId`                                                                                                         |
+| Invitations    | `GET`, `POST /invitations`; `DELETE /invitations/:id`; `POST /invitations/preview`, `/accept`, `/register`                                                 |
+| Tickets        | `GET`, `POST /tickets`; `GET`, `PATCH /tickets/:number`; `POST /tickets/:number/messages`                                                                  |
+| Customers      | `GET /customers`; `GET`, `PATCH /customers/:customerId`                                                                                                    |
+| Teams and tags | CRUD on `/teams` (plus team members) and `/tags`                                                                                                           |
+| SLA policy     | `GET`, `PUT /sla-policy`                                                                                                                                   |
+| Search         | `GET /search?q=`                                                                                                                                           |
+| Dashboard      | `GET /dashboard` (live metrics; organization scope for owners/admins, own tickets for agents)                                                              |
+| Analytics      | `GET /analytics` (historical trends over a range of up to a year; organization scope for owners/admins, own tickets and actions for agents)                |
+| Audit log      | `GET /audit-log` (owners and admins; filters, keyset pagination)                                                                                           |
 
 **Errors** use RFC 9457 `application/problem+json` with a stable `code` (for example
 `VALIDATION_FAILED`, `NOT_FOUND`, `RATE_LIMITED`, `TICKET_CLOSED`), a `requestId` that also
@@ -349,7 +399,7 @@ printing their values.
 | `SESSION_SECRET`              | Key for hashing session and invitation tokens (generate your own) |
 | `WEB_ORIGIN`                  | Allowed browser origin(s) for the CSRF check                      |
 | `API_HOST`, `API_PORT`        | API listen address                                                |
-| `RATE_LIMIT_*`                | Global and sign-in rate limits                                    |
+| `RATE_LIMIT_*`                | Global, sign-in and account rate limits                           |
 | `SLA_SWEEP_*`, `AUTO_CLOSE_*` | Sweep intervals and batch sizes                                   |
 
 Production-only rules (proxy secret, `__Host-` cookie, HTTPS origins) are described in
@@ -415,9 +465,7 @@ Production-only rules (proxy secret, `__Host-` cookie, HTTPS origins) are descri
 - **Analytics extras:** period-over-period comparisons, business-hours time, CSV export,
   and history-accurate attributes (priority and assignee at the time, replayed from the
   timeline).
-- **Account self-service:** profile, password change and reset, "sign out other devices".
-- **Organization lifecycle:** leave an organization, transfer ownership, delete an organization.
-- **Audit-log viewer** for owners and admins (entries are already recorded).
+- **Account self-service extras:** password reset by email (needs email delivery).
 - **SLA:** pausing clocks while pending, business-hours calendars, breach notifications.
 - **Email:** invitation and password-reset emails, customer email intake and reply delivery.
 - **Real-time updates** (Socket.IO) and **Redis** for shared rate limits and job queues.

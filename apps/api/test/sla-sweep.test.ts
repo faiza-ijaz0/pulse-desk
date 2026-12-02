@@ -32,6 +32,8 @@ function state(overrides: Partial<SlaTicketState> = {}): SlaTicketState {
     closedAt: null,
     firstResponseBreachedAt: null,
     resolutionBreachedAt: null,
+    slaPausedAt: null,
+    slaPausedMs: 0,
     ...overrides,
   };
 }
@@ -72,6 +74,41 @@ describe('breachesToRecord', () => {
   it('follows the due date as stored after a priority change moved it later', () => {
     // Not yet due under the new (later) date, so nothing to record.
     expect(breachesToRecord(state({ firstResponseDueAt: at(480) }), at(100))).toEqual([]);
+  });
+});
+
+describe('breachesToRecord — the resolution pause while PENDING (M8)', () => {
+  const replied = { firstRespondedAt: at(10) };
+
+  it('records no resolution breach for a paused ticket, however long past the stored due date', () => {
+    const paused = state({ ...replied, status: 'PENDING', slaPausedAt: at(100) });
+    expect(breachesToRecord(paused, at(10_000))).toEqual([]);
+    // A pause starting exactly at the due instant is still a pause.
+    expect(breachesToRecord({ ...paused, slaPausedAt: at(240) }, at(10_000))).toEqual([]);
+  });
+
+  it('still records a first-response breach while PENDING (first response never pauses)', () => {
+    const owed = state({ status: 'PENDING', slaPausedAt: at(20) });
+    expect(breachesToRecord(owed, at(31)).map((b) => b.target)).toEqual(['firstResponse']);
+  });
+
+  it('records a resolution that was already overdue when the pause began', () => {
+    const late = state({ ...replied, status: 'PENDING', slaPausedAt: at(241) });
+    expect(breachesToRecord(late, at(300))).toEqual([
+      { target: 'resolution', type: 'SLA_RESOLUTION_BREACHED', dueAt: at(240) },
+    ]);
+  });
+
+  it('treats ON_HOLD and other statuses as running, as before', () => {
+    expect(
+      breachesToRecord(state({ ...replied, status: 'ON_HOLD' }), at(241)).map((b) => b.target),
+    ).toEqual(['resolution']);
+    // After a resume the stored due date already includes the pause: it applies as stored.
+    const resumed = state({ ...replied, resolutionDueAt: at(300), slaPausedMs: 60 * MINUTE });
+    expect(breachesToRecord(resumed, at(300))).toEqual([]);
+    expect(breachesToRecord(resumed, new Date(at(300).getTime() + 1)).map((b) => b.target)).toEqual(
+      ['resolution'],
+    );
   });
 });
 

@@ -41,6 +41,8 @@ test.describe('SPA security headers', () => {
       ['/team', 'Agents & teams'],
       ['/sla', 'SLA policies'],
       ['/settings', 'Settings'],
+      ['/account', 'Account'],
+      ['/audit-log', 'Audit log'],
     ] as const) {
       await page.goto(path);
       await expect(page.getByRole('heading', { level: 1, name: heading })).toBeVisible();

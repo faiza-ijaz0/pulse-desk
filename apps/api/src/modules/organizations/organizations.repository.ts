@@ -1,4 +1,5 @@
 import type { Database, Prisma } from '@pulsedesk/db';
+import { withTransactionRetry } from '../../lib/transactions.ts';
 
 const organizationSelect = {
   id: true,
@@ -81,7 +82,77 @@ export function createOrganizationsRepository(db: Database) {
         return organization;
       });
     },
+
+    delete(input: { organizationId: string; actorUserId: string; confirmationName: string }) {
+      return deleteOrganization(db, input);
+    },
   };
 }
 
 export type OrganizationsRepository = ReturnType<typeof createOrganizationsRepository>;
+
+/** What a deletion found under its locks; only `deleted` changed anything. */
+export type DeleteOutcome =
+  | { kind: 'deleted'; slug: string; counts: DeletedCounts }
+  | { kind: 'not_owner' }
+  | { kind: 'name_mismatch' }
+  | { kind: 'gone' };
+
+export type DeletedCounts = { members: number; tickets: number; customers: number };
+
+/** A big organization's cascade can take a while; the default interactive limit is 5 s. */
+const DELETE_TIMEOUT_MS = 60_000;
+
+/**
+ * Deletes an organization and, through the schema's cascades, every row it owns (members,
+ * invitations, teams, customers, tickets with their messages, events and tags, SLA policies,
+ * tags and audit entries). Users and other organizations are untouched.
+ *
+ * Lock order (docs/architecture/data-model.md, "Concurrency"): first every row that some
+ * writer locks *before* the organization row (memberships, teams, tags, customers, SLA
+ * policies and targets, each table in key order), then the organization row, and only then
+ * the delete, whose cascade reaches tickets last. In-flight writes therefore finish first and
+ * later ones wait and then find nothing. Writers whose own orders disagree (adding a team
+ * member locks the team before the membership) can still meet this in a deadlock; PostgreSQL
+ * aborts one side and withTransactionRetry re-runs it against the new state.
+ *
+ * Who may delete and the typed name are re-checked under the locks, against the stored state.
+ */
+export function deleteOrganization(
+  db: Database,
+  input: { organizationId: string; actorUserId: string; confirmationName: string },
+): Promise<DeleteOutcome> {
+  const { organizationId } = input;
+  return withTransactionRetry(() =>
+    db.$transaction(
+      async (tx): Promise<DeleteOutcome> => {
+        await tx.$queryRaw`SELECT 1 FROM "Membership" WHERE "organizationId" = ${organizationId}::uuid ORDER BY "userId" FOR UPDATE`;
+        await tx.$queryRaw`SELECT 1 FROM "Team" WHERE "organizationId" = ${organizationId}::uuid ORDER BY "id" FOR UPDATE`;
+        await tx.$queryRaw`SELECT 1 FROM "Tag" WHERE "organizationId" = ${organizationId}::uuid ORDER BY "id" FOR UPDATE`;
+        await tx.$queryRaw`SELECT 1 FROM "Customer" WHERE "organizationId" = ${organizationId}::uuid ORDER BY "id" FOR UPDATE`;
+        await tx.$queryRaw`SELECT 1 FROM "SlaPolicy" WHERE "organizationId" = ${organizationId}::uuid ORDER BY "id" FOR UPDATE`;
+        await tx.$queryRaw`SELECT 1 FROM "SlaTarget" WHERE "organizationId" = ${organizationId}::uuid ORDER BY "id" FOR UPDATE`;
+        const [organization] = await tx.$queryRaw<{ name: string; slug: string }[]>`
+          SELECT "name", "slug" FROM "Organization" WHERE "id" = ${organizationId}::uuid FOR UPDATE`;
+        if (!organization) return { kind: 'gone' };
+
+        const actor = await tx.membership.findUnique({
+          where: { organizationId_userId: { organizationId, userId: input.actorUserId } },
+          select: { role: true },
+        });
+        if (!actor) return { kind: 'gone' };
+        if (actor.role !== 'OWNER') return { kind: 'not_owner' };
+        if (organization.name !== input.confirmationName) return { kind: 'name_mismatch' };
+
+        const counts: DeletedCounts = {
+          members: await tx.membership.count({ where: { organizationId } }),
+          tickets: await tx.ticket.count({ where: { organizationId } }),
+          customers: await tx.customer.count({ where: { organizationId } }),
+        };
+        await tx.organization.delete({ where: { id: organizationId } });
+        return { kind: 'deleted', slug: organization.slug, counts };
+      },
+      { timeout: DELETE_TIMEOUT_MS },
+    ),
+  );
+}

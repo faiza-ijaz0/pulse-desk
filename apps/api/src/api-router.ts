@@ -2,17 +2,30 @@ import type { Database } from '@pulsedesk/db';
 import { Router } from 'express';
 import type { Env } from './config/env.ts';
 import { authenticate, requireTenant } from './http/middleware/authenticate.ts';
-import { authRateLimits } from './http/middleware/rate-limit.ts';
+import {
+  accountRateLimits,
+  authRateLimits,
+  passwordChangeRateLimits,
+} from './http/middleware/rate-limit.ts';
 import type { Clock } from './lib/clock.ts';
 import type { Logger } from './lib/logger.ts';
+import { createAccountController } from './modules/account/account.controller.ts';
+import { createAccountRepository } from './modules/account/account.repository.ts';
+import { accountRoutes } from './modules/account/account.routes.ts';
+import { createAccountService } from './modules/account/account.service.ts';
 import { createAnalyticsController } from './modules/analytics/analytics.controller.ts';
 import { createAnalyticsRepository } from './modules/analytics/analytics.repository.ts';
 import { analyticsRoutes } from './modules/analytics/analytics.routes.ts';
 import { createAnalyticsService } from './modules/analytics/analytics.service.ts';
+import { createAuditLogController } from './modules/audit-log/audit-log.controller.ts';
+import { createAuditLogRepository } from './modules/audit-log/audit-log.repository.ts';
+import { auditLogRoutes } from './modules/audit-log/audit-log.routes.ts';
+import { createAuditLogService } from './modules/audit-log/audit-log.service.ts';
 import { createAuthController } from './modules/auth/auth.controller.ts';
 import { createAuthRepository } from './modules/auth/auth.repository.ts';
 import { authRoutes } from './modules/auth/auth.routes.ts';
 import { createAuthService } from './modules/auth/auth.service.ts';
+import { createConfirmPassword } from './modules/auth/reauthenticate.ts';
 import { sessionCookieConfig } from './modules/auth/session-cookie.ts';
 import { createCustomersController } from './modules/customers/customers.controller.ts';
 import { createCustomersRepository } from './modules/customers/customers.repository.ts';
@@ -82,10 +95,42 @@ export function createApiRouter({ env, db, logger, clock }: ApiRouterDependencie
 
   // One set of limiters, so an invitation sign-up and a normal sign-up share their budget.
   const limits = authRateLimits(env.RATE_LIMIT_AUTH_PER_15_MINUTES);
+  // Every check of the current password (password change, ownership transfer, organization
+  // deletion) shares one failures budget, so a stolen session gets one set of guesses, not three.
+  const passwordFailures = passwordChangeRateLimits(env.RATE_LIMIT_AUTH_PER_15_MINUTES);
+  const accountRepository = createAccountRepository(db);
+  const confirmPassword = createConfirmPassword(accountRepository);
+  const membersService = createMembersService({
+    repository: createMembersRepository(db),
+    clock,
+    confirmPassword,
+  });
 
   const router = Router();
   router.use(authenticate(authService, cookie));
   router.use(authRoutes(createAuthController({ service: authService, cookie, clock }), limits));
+  router.use(
+    accountRoutes(
+      createAccountController({
+        service: createAccountService({
+          repository: accountRepository,
+          auth: authService,
+          clock,
+          logger,
+          config: {
+            idleTimeoutMinutes: env.SESSION_IDLE_TIMEOUT_MINUTES,
+            sessionSecret: env.SESSION_SECRET,
+          },
+        }),
+        cookie,
+        clock,
+      }),
+      {
+        writes: accountRateLimits(env.RATE_LIMIT_ACCOUNT_PER_15_MINUTES),
+        passwordFailures,
+      },
+    ),
+  );
   router.use(
     invitationsRoutes(
       createInvitationsController({
@@ -105,10 +150,16 @@ export function createApiRouter({ env, db, logger, clock }: ApiRouterDependencie
   );
   router.use(
     organizationsRoutes(
-      createOrganizationsController(
-        createOrganizationsService({ repository: createOrganizationsRepository(db) }),
-      ),
+      createOrganizationsController({
+        organizations: createOrganizationsService({
+          repository: createOrganizationsRepository(db),
+          confirmPassword,
+          logger,
+        }),
+        members: membersService,
+      }),
       tenant,
+      passwordFailures,
     ),
   );
   router.use(
@@ -119,14 +170,7 @@ export function createApiRouter({ env, db, logger, clock }: ApiRouterDependencie
       tenant,
     ),
   );
-  router.use(
-    membersRoutes(
-      createMembersController(
-        createMembersService({ repository: createMembersRepository(db), clock }),
-      ),
-      tenant,
-    ),
-  );
+  router.use(membersRoutes(createMembersController(membersService), tenant));
   const ticketsRepository = createTicketsRepository(db);
   const customersRepository = createCustomersRepository(db);
   const customersService = createCustomersService({ repository: customersRepository });
@@ -177,6 +221,12 @@ export function createApiRouter({ env, db, logger, clock }: ApiRouterDependencie
       createAnalyticsController(
         createAnalyticsService({ repository: createAnalyticsRepository(db), clock }),
       ),
+      tenant,
+    ),
+  );
+  router.use(
+    auditLogRoutes(
+      createAuditLogController(createAuditLogService({ repository: createAuditLogRepository(db) })),
       tenant,
     ),
   );

@@ -7,6 +7,7 @@ import {
   SLA_STATUSES,
   type DashboardSummary,
   type Role,
+  type SlaStatus,
 } from '@pulsedesk/shared';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -60,6 +61,9 @@ type TicketSetup = {
   closedAt?: Date | null;
   firstResponseBreachedAt?: Date | null;
   resolutionBreachedAt?: Date | null;
+  /** The resolution pause (M8); a pause start is only valid while PENDING (CHECK). */
+  slaPausedAt?: Date | null;
+  slaPausedMinutes?: number;
   subject?: string;
 };
 
@@ -83,6 +87,8 @@ async function ticket(org: Org, setup: TicketSetup = {}) {
       closedAt: setup.closedAt ?? null,
       firstResponseBreachedAt: setup.firstResponseBreachedAt ?? null,
       resolutionBreachedAt: setup.resolutionBreachedAt ?? null,
+      slaPausedAt: setup.slaPausedAt ?? null,
+      slaPausedMs: BigInt((setup.slaPausedMinutes ?? 0) * MINUTE),
     },
   });
 }
@@ -236,47 +242,140 @@ describe('dashboard metrics', () => {
     const org = await newOrg('sla');
     const created = at(-HOUR);
     const later = at(10 * HOUR);
-    // Each case: what it pins down. Unless stated, resolution is due much later (on track).
-    const cases: TicketSetup[] = [
-      { firstResponseDueAt: NOW }, // due exactly now: still at risk, not breached
-      { firstResponseDueAt: at(-1) }, // 1 ms past due: breached
-      { firstResponseDueAt: at(20 * MINUTE) }, // exactly 25 % of the window left: at risk
-      { firstResponseDueAt: at(20 * MINUTE + 1) }, // 1 ms more than 25 % left: on track
-      { firstResponseDueAt: at(-10 * MINUTE), firstRespondedAt: at(-10 * MINUTE) }, // replied at the due date: met
-      { firstResponseDueAt: at(-10 * MINUTE), firstRespondedAt: at(-10 * MINUTE + 1) }, // 1 ms late: breached
+    // Each case: what it pins down, and its overall state written out by hand (`null`: not
+    // active, so not classified). Unless stated, resolution is due much later (on track).
+    const cases: { expect: SlaStatus | null; setup: TicketSetup }[] = [
+      { expect: 'at_risk', setup: { firstResponseDueAt: NOW } }, // due exactly now: still at risk, not breached
+      { expect: 'first_response_breached', setup: { firstResponseDueAt: at(-1) } }, // 1 ms past due: breached
+      { expect: 'at_risk', setup: { firstResponseDueAt: at(20 * MINUTE) } }, // exactly 25 % of the window left: at risk
+      { expect: 'on_track', setup: { firstResponseDueAt: at(20 * MINUTE + 1) } }, // 1 ms more than 25 % left: on track
       {
-        firstResponseDueAt: at(HOUR),
-        firstRespondedAt: at(-30 * MINUTE),
-        firstResponseBreachedAt: at(-20 * MINUTE),
-      }, // a recorded breach stays a breach
-      { firstResponseDueAt: null, resolutionDueAt: null }, // no SLA policy: none
-      { firstResponseDueAt: at(HOUR), resolutionBreachedAt: at(-MINUTE) }, // recorded resolution breach
-      { firstResponseDueAt: at(-HOUR / 2), resolutionDueAt: at(-1) }, // both breached: resolution wins
+        expect: 'on_track', // first response met at the due date; resolution on track wins over met
+        setup: { firstResponseDueAt: at(-10 * MINUTE), firstRespondedAt: at(-10 * MINUTE) },
+      },
       {
-        firstResponseDueAt: at(-30 * MINUTE),
-        firstRespondedAt: at(-40 * MINUTE),
-        resolutionDueAt: null,
-      }, // met, no resolution target
-      { firstResponseDueAt: at(5 * MINUTE), resolutionDueAt: at(10 * MINUTE) }, // both at risk
-      { status: 'PENDING', firstResponseDueAt: at(-MINUTE) }, // pending still counts
-      { status: 'ON_HOLD', firstResponseDueAt: at(2 * HOUR) }, // on hold, on track
-      { createdAt: at(HOUR), firstResponseDueAt: at(2 * HOUR) }, // created "in the future": odd data, no crash
-      { status: 'SOLVED', firstResponseDueAt: at(-HOUR / 2), solvedAt: at(-MINUTE) }, // not active: excluded
-      { status: 'CLOSED', resolutionDueAt: at(-DAY), solvedAt: at(-2 * DAY), closedAt: at(-DAY) }, // excluded
+        expect: 'first_response_breached', // replied 1 ms late
+        setup: { firstResponseDueAt: at(-10 * MINUTE), firstRespondedAt: at(-10 * MINUTE + 1) },
+      },
+      {
+        expect: 'first_response_breached', // a recorded breach stays a breach
+        setup: {
+          firstResponseDueAt: at(HOUR),
+          firstRespondedAt: at(-30 * MINUTE),
+          firstResponseBreachedAt: at(-20 * MINUTE),
+        },
+      },
+      { expect: 'none', setup: { firstResponseDueAt: null, resolutionDueAt: null } }, // no SLA policy
+      {
+        expect: 'resolution_breached', // recorded resolution breach
+        setup: { firstResponseDueAt: at(HOUR), resolutionBreachedAt: at(-MINUTE) },
+      },
+      {
+        expect: 'resolution_breached', // both breached: resolution wins
+        setup: { firstResponseDueAt: at(-HOUR / 2), resolutionDueAt: at(-1) },
+      },
+      {
+        expect: 'met', // met, no resolution target
+        setup: {
+          firstResponseDueAt: at(-30 * MINUTE),
+          firstRespondedAt: at(-40 * MINUTE),
+          resolutionDueAt: null,
+        },
+      },
+      {
+        expect: 'at_risk', // both at risk
+        setup: { firstResponseDueAt: at(5 * MINUTE), resolutionDueAt: at(10 * MINUTE) },
+      },
+      {
+        expect: 'first_response_breached', // pending still counts; no pause recorded, nothing paused
+        setup: { status: 'PENDING', firstResponseDueAt: at(-MINUTE) },
+      },
+      // M8: the resolution clock pauses while PENDING (first response never does).
+      {
+        expect: 'paused', // paused before its due date, now past it: still paused
+        setup: {
+          status: 'PENDING',
+          firstResponseDueAt: at(-30 * MINUTE),
+          firstRespondedAt: at(-40 * MINUTE),
+          resolutionDueAt: at(-1),
+          slaPausedAt: at(-20 * MINUTE),
+        },
+      },
+      {
+        expect: 'paused', // paused exactly at the due instant: paused, not breached
+        setup: {
+          status: 'PENDING',
+          firstResponseDueAt: null,
+          resolutionDueAt: at(-10 * MINUTE),
+          slaPausedAt: at(-10 * MINUTE),
+        },
+      },
+      {
+        expect: 'resolution_breached', // overdue before the pause began
+        setup: {
+          status: 'PENDING',
+          firstResponseDueAt: at(HOUR),
+          resolutionDueAt: at(-20 * MINUTE),
+          slaPausedAt: at(-10 * MINUTE),
+        },
+      },
+      {
+        expect: 'on_track', // paused, but a first reply is still owed
+        setup: {
+          status: 'PENDING',
+          firstResponseDueAt: at(2 * HOUR),
+          resolutionDueAt: at(-1),
+          slaPausedAt: at(-30 * MINUTE),
+        },
+      },
+      {
+        // Resumed: the at-risk window excludes the 40 paused minutes (80 − 40 = 40, 25 % = 10,
+        // 20 left): on track. Counting the pause in the window (25 % of 80 = 20) would say at risk.
+        expect: 'on_track',
+        setup: {
+          firstResponseDueAt: at(2 * HOUR),
+          resolutionDueAt: at(20 * MINUTE),
+          slaPausedMinutes: 40,
+        },
+      },
+      { expect: 'on_track', setup: { status: 'ON_HOLD', firstResponseDueAt: at(2 * HOUR) } }, // on hold doesn't pause
+      {
+        expect: 'on_track', // created "in the future": odd data, no crash
+        setup: { createdAt: at(HOUR), firstResponseDueAt: at(2 * HOUR) },
+      },
+      {
+        expect: null, // not active: excluded
+        setup: { status: 'SOLVED', firstResponseDueAt: at(-HOUR / 2), solvedAt: at(-MINUTE) },
+      },
+      {
+        expect: null, // not active: excluded
+        setup: {
+          status: 'CLOSED',
+          resolutionDueAt: at(-DAY),
+          solvedAt: at(-2 * DAY),
+          closedAt: at(-DAY),
+        },
+      },
     ];
-    for (const setup of cases) {
-      await ticket(org, { createdAt: created, resolutionDueAt: later, ...setup });
+    const rows: Awaited<ReturnType<typeof ticket>>[] = [];
+    for (const { setup } of cases) {
+      rows.push(await ticket(org, { createdAt: created, resolutionDueAt: later, ...setup }));
     }
+
+    // The hand-written expectations agree with evaluateSla, case by case, so the SQL below is
+    // checked against fixed answers rather than only against the JavaScript.
+    const expected: Record<string, number> = Object.fromEntries(SLA_STATUSES.map((s) => [s, 0]));
+    cases.forEach((c, i) => {
+      const t = rows[i]!;
+      expect(ACTIVE_TICKET_STATUSES.includes(t.status), `case ${i} active`).toBe(c.expect !== null);
+      if (c.expect === null) return;
+      const status = evaluateSla({ ...t, slaPausedMs: Number(t.slaPausedMs) }, NOW).status;
+      expect(status, `case ${i}`).toBe(c.expect);
+      expected[c.expect] = (expected[c.expect] ?? 0) + 1;
+    });
 
     const summary = await summaryAt(org);
     const stored = await db.ticket.findMany({ where: { organizationId: org.organizationId } });
-    const active = stored.filter((t) => ACTIVE_TICKET_STATUSES.includes(t.status));
-    const expected: Record<string, number> = Object.fromEntries(SLA_STATUSES.map((s) => [s, 0]));
-    for (const t of active) {
-      const status = evaluateSla(t, NOW).status;
-      expected[status] = (expected[status] ?? 0) + 1;
-    }
-
     expect(summary.sla.active).toEqual(expected);
     // The fixture really hits every state.
     expect(Object.values(expected).every((n) => n > 0)).toBe(true);
@@ -285,7 +384,11 @@ describe('dashboard metrics', () => {
     for (const listed of summary.sla.attention) {
       const storedTicket = byNumber.get(listed.number);
       expect(storedTicket).toBeDefined();
-      if (storedTicket) expect(evaluateSla(storedTicket, NOW).status).toBe(listed.status);
+      if (storedTicket)
+        expect(
+          evaluateSla({ ...storedTicket, slaPausedMs: Number(storedTicket.slaPausedMs) }, NOW)
+            .status,
+        ).toBe(listed.status);
     }
   });
 
@@ -423,5 +526,27 @@ describe('dashboard metrics', () => {
     expect(own.tickets.byStatus).toEqual({ OPEN: 2, PENDING: 1, ON_HOLD: 1, SOLVED: 1, CLOSED: 0 });
     expect(own.sla.active.first_response_breached).toBe(1);
     expect(own.agents.map((a) => a.userId)).toEqual([busy.userId]);
+  });
+});
+
+describe('dashboard: paused tickets (M8)', () => {
+  it('counts a paused ticket in its own organization only', async () => {
+    const mine = await newOrg('paused-mine');
+    const theirs = await newOrg('paused-theirs');
+    await ticket(theirs, {
+      status: 'PENDING',
+      firstResponseDueAt: null,
+      resolutionDueAt: at(-1),
+      slaPausedAt: at(-HOUR / 2),
+    });
+    await ticket(mine, { firstResponseDueAt: null, resolutionDueAt: at(2 * HOUR) });
+
+    const own = await summaryAt(mine);
+    const other = await summaryAt(theirs);
+    expect(own.sla.active.paused).toBe(0);
+    expect(other.sla.active.paused).toBe(1);
+    // Paused is neither at risk nor breached, and not listed as needing attention.
+    expect(other.sla.attention).toEqual([]);
+    expect(other.sla.active.resolution_breached).toBe(0);
   });
 });

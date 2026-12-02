@@ -23,6 +23,7 @@ export const PERMISSIONS = [
   'organization:update',
   'organization:delete',
   'organization:transfer-ownership',
+  'audit:read',
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
@@ -46,6 +47,7 @@ const ADMIN_PERMISSIONS = [
   'member:change-role',
   'analytics:read-all',
   'organization:update',
+  'audit:read',
 ] as const satisfies readonly Permission[];
 
 /**

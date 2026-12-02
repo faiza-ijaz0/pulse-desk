@@ -24,6 +24,7 @@ export function dashboardScope(role: Role): DashboardScope {
 const SLA_KEYS = [
   'none',
   'met',
+  'paused',
   'on_track',
   'at_risk',
   'first_response_breached',

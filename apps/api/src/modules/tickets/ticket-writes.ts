@@ -1,4 +1,7 @@
 import {
+  resolutionClockAt,
+  resolutionDueAtForTarget,
+  slaPauseChangesForStatus,
   transitionTicketStatus,
   type CreateMessageRequest,
   type CreateTicketInput,
@@ -12,6 +15,7 @@ import {
   ValidationError,
 } from '../../http/errors.ts';
 import type { Clock } from '../../lib/clock.ts';
+import { pausingInEffect } from '../sla/sla-pause-gate.ts';
 import type { StoredEvent } from './ticket-event-data.ts';
 import { assertCanAssign } from './tickets.policy.ts';
 import type {
@@ -138,6 +142,14 @@ export function createTicketWrites({
         const events: StoredEvent[] = [];
 
         if (input.status !== undefined && input.status !== ticket.status) {
+          // The pause gate (M9) decides whether a status change writes pause bookkeeping, so it
+          // is read only for a real status change, and only now that the row is locked: from
+          // here until commit it can't change, so this write follows exactly one rule set.
+          // Throws (503) for a gate this code can't work with, and for a ticket that
+          // contradicts it. Other edits (priority, assignee, team, tags) never write pause
+          // columns and don't read the gate: a priority change reads the stored pause columns
+          // as the breach sweep and dashboard do, which I2 keeps consistent with the gate.
+          const pausing = pausingInEffect(await scope.slaPauseGate(), ticket);
           const { status, solvedAt, closedAt } = ticket;
           const result = transitionTicketStatus(
             { status, solvedAt, closedAt },
@@ -147,8 +159,24 @@ export function createTicketWrites({
           );
           if (!result.ok) throw new InvalidStatusTransitionError(result.reason);
           Object.assign(changes, result.state);
+          // The resolution SLA pauses while PENDING (sla-pause.ts): entering it starts a pause,
+          // leaving it ends the pause, adds it to the total and pushes the due date out. Read
+          // from the row as locked, so a repeated or concurrent change can't count a pause twice.
+          // Only while the gate is ACTIVE; while DORMANT no ticket carries a pause start.
+          if (pausing) Object.assign(changes, slaPauseChangesForStatus(ticket, input.status, now));
           events.push({ type: 'STATUS_CHANGED', data: { from: ticket.status, to: input.status } });
         }
+
+        // The ticket as this write leaves it, for the SLA rules below (status and pause first).
+        const after = {
+          status: changes.status ?? ticket.status,
+          resolutionDueAt:
+            changes.resolutionDueAt === undefined
+              ? ticket.resolutionDueAt
+              : changes.resolutionDueAt,
+          slaPausedAt: changes.slaPausedAt === undefined ? ticket.slaPausedAt : changes.slaPausedAt,
+          slaPausedMs: changes.slaPausedMs ?? ticket.slaPausedMs,
+        };
 
         if (input.priority !== undefined && input.priority !== ticket.priority) {
           changes.priority = input.priority;
@@ -163,12 +191,24 @@ export function createTicketWrites({
             ? await scope.slaTarget(ticket.slaPolicyId, input.priority)
             : null;
           if (target) {
+            // First response never pauses: from creation, as before.
             const due = dueDates(ticket.createdAt, target);
             if (ticket.firstRespondedAt === null && !hasPassed(ticket.firstResponseDueAt, now)) {
               changes.firstResponseDueAt = due.firstResponseDueAt;
             }
-            if (ticket.solvedAt === null && !hasPassed(ticket.resolutionDueAt, now)) {
-              changes.resolutionDueAt = due.resolutionDueAt;
+            // Resolution counts every finished pause (a pause still running is added when it
+            // ends), and "already reached?" is judged where its clock stands: at the pause
+            // start while paused. So a priority change never undoes paused time, and never
+            // rescues a target that was missed.
+            if (
+              ticket.solvedAt === null &&
+              !hasPassed(after.resolutionDueAt, resolutionClockAt(after, now))
+            ) {
+              changes.resolutionDueAt = resolutionDueAtForTarget(
+                ticket.createdAt,
+                target.resolutionMinutes,
+                after,
+              );
             }
           }
         }

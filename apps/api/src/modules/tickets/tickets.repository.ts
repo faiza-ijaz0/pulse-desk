@@ -11,6 +11,7 @@ import type {
 import type { TicketCursor, TicketSort } from '@pulsedesk/shared';
 import { literalContains } from '../../lib/like.ts';
 import { withTransactionRetry } from '../../lib/transactions.ts';
+import type { SlaPauseGate } from '../sla/sla-pause-gate.ts';
 import type { StoredEvent } from './ticket-event-data.ts';
 
 const ticketSummarySelect = {
@@ -27,6 +28,10 @@ const ticketSummarySelect = {
   closedAt: true,
   firstResponseBreachedAt: true,
   resolutionBreachedAt: true,
+  // The resolution SLA pause (M8). `slaPausedMs` is a BIGINT: read as a bigint here and
+  // turned into a number before any SLA arithmetic; it never appears in a response.
+  slaPausedAt: true,
+  slaPausedMs: true,
   createdAt: true,
   updatedAt: true,
   // Customer, assignee, team and tags are joined through composite (organizationId, id)
@@ -133,10 +138,22 @@ const lockedTicketSelect = {
   firstRespondedAt: true,
   solvedAt: true,
   closedAt: true,
+  resolutionBreachedAt: true,
+  slaPausedAt: true,
+  slaPausedMs: true,
   tags: { select: { tagId: true } },
 } as const satisfies Prisma.TicketSelect;
 
-export type LockedTicket = Prisma.TicketGetPayload<{ select: typeof lockedTicketSelect }>;
+/** The locked ticket, with the stored BIGINT pause total as a number (exact far beyond need). */
+export type LockedTicket = Omit<
+  Prisma.TicketGetPayload<{ select: typeof lockedTicketSelect }>,
+  'slaPausedMs'
+> & { slaPausedMs: number };
+
+/** A stored BIGINT millisecond total as a number: exact up to 2^53 ms (about 285,000 years). */
+export function pausedMsOf(value: bigint): number {
+  return Number(value);
+}
 
 export type SlaTarget = {
   slaPolicyId: string;
@@ -168,6 +185,8 @@ export type TicketChanges = Partial<{
   resolutionDueAt: Date | null;
   solvedAt: Date | null;
   closedAt: Date | null;
+  slaPausedAt: Date | null;
+  slaPausedMs: number;
   updatedAt: Date;
 }>;
 
@@ -301,10 +320,24 @@ function writeScope(tx: TransactionClient, organizationId: string) {
         WHERE "organizationId" = ${organizationId}::uuid AND "number" = ${number}
         FOR UPDATE`;
       if (locked.length === 0) return null;
-      return tx.ticket.findUnique({
+      const ticket = await tx.ticket.findUnique({
         where: { organizationId_number: { organizationId, number } },
         select: lockedTicketSelect,
       });
+      return ticket && { ...ticket, slaPausedMs: pausedMsOf(ticket.slaPausedMs) };
+    },
+
+    /**
+     * The SLA pause gate (M9), read without a lock. Call it only after lockTicket: activation
+     * and deactivation hold the Ticket table in EXCLUSIVE mode while they change the gate, so
+     * once this transaction holds a ticket row lock the gate can't change until it commits,
+     * and (at READ COMMITTED) this read sees any change committed before the lock was granted.
+     */
+    async slaPauseGate(): Promise<SlaPauseGate | null> {
+      const rows = await tx.$queryRaw<SlaPauseGate[]>`
+        SELECT "state"::text AS "state", "contractVersion"
+        FROM "SlaPauseGate" WHERE "id" = 1`;
+      return rows[0] ?? null;
     },
 
     async updateTicket(ticketId: string, changes: TicketChanges): Promise<void> {
@@ -366,8 +399,12 @@ export function createTicketsRepository(db: Database) {
      * transaction aborted by a deadlock or a raced foreign key is re-run from scratch.
      */
     write<T>(organizationId: string, fn: (scope: TicketWriteScope) => Promise<T>): Promise<T> {
+      // READ COMMITTED, pinned rather than assumed: the SLA pause gate is read in a statement
+      // after the row lock and must see what committed before it (see slaPauseGate).
       return withTransactionRetry(() =>
-        db.$transaction((tx) => fn(writeScope(tx, organizationId))),
+        db.$transaction((tx) => fn(writeScope(tx, organizationId)), {
+          isolationLevel: 'ReadCommitted',
+        }),
       );
     },
 

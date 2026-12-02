@@ -13,6 +13,8 @@ import {
   createAutoCloseScheduler,
 } from './modules/auto-close/auto-close.scheduler.ts';
 import { createAutoCloseService } from './modules/auto-close/auto-close.service.ts';
+import { createSlaPauseGateRepository } from './modules/sla/sla-pause-gate.repository.ts';
+import { createSlaPauseGateService } from './modules/sla/sla-pause-gate.service.ts';
 import { createSlaSweepRepository } from './modules/sla/sla-sweep.repository.ts';
 import { createSlaSweepScheduler, slaSweepIntervalMs } from './modules/sla/sla-sweep.scheduler.ts';
 import { createSlaSweepService } from './modules/sla/sla-sweep.service.ts';
@@ -45,12 +47,15 @@ async function main(): Promise<void> {
   // Prisma connects lazily, so a database outage doesn't stop the process from starting
   // (GET /health stays liveness-only); requests that need the database fail with a 503.
   const db = createPrismaClient({ connectionString: env.DATABASE_URL });
-  const apiRouter = createApiRouter({ env, db, logger, clock: systemClock });
+  // One Clock for everything in this process: ticket status writes (through the router), the
+  // sweeps and the SLA pause gate's activation all read this same instance (M9).
+  const clock = systemClock;
+  const apiRouter = createApiRouter({ env, db, logger, clock });
   const server = createServer(
     createApp({
       env,
       logger,
-      clock: systemClock,
+      clock,
       apiRouter,
       checkDatabase: () => db.$queryRaw`SELECT 1`,
     }),
@@ -62,7 +67,7 @@ async function main(): Promise<void> {
   const sweepIntervalMs = slaSweepIntervalMs(env);
   const slaSweepService = createSlaSweepService({
     repository: createSlaSweepRepository(db),
-    clock: systemClock,
+    clock,
     logger,
     batchSize: env.SLA_SWEEP_BATCH_SIZE,
   });
@@ -79,7 +84,7 @@ async function main(): Promise<void> {
   const autoCloseMs = autoCloseIntervalMs(env);
   const autoCloseService = createAutoCloseService({
     repository: createAutoCloseRepository(db),
-    clock: systemClock,
+    clock,
     logger,
     batchSize: env.AUTO_CLOSE_BATCH_SIZE,
   });
@@ -91,6 +96,19 @@ async function main(): Promise<void> {
           logger,
           sweep: (options) => autoCloseService.sweep(options),
         });
+
+  // The SLA pause gate's startup action (SLA_PAUSE_GATE_ACTION), before the server listens or
+  // the sweeps start. It is awaited to the end, never raced against a timer here: when it
+  // returns, its transaction has committed or rolled back, so no change can land later. The
+  // database and Prisma bound how long it can take (sla-pause-gate.repository.ts). A failure is
+  // logged with its read-back commit status and never stops the process; ticket writes read the
+  // gate under their own row lock, so they follow whatever state is actually committed.
+  const slaPauseGate = createSlaPauseGateService({
+    repository: createSlaPauseGateRepository(db),
+    clock,
+    logger,
+  });
+  await slaPauseGate.runStartupAction(env.SLA_PAUSE_GATE_ACTION);
 
   const shutdown = createShutdown({
     server,
@@ -113,6 +131,10 @@ async function main(): Promise<void> {
       { host: env.API_HOST, port: env.API_PORT, env: env.NODE_ENV },
       'PulseDesk API listening',
     );
+    // Read-only and not awaited: a slow or unreachable database never delays serving.
+    slaPauseGate.checkInvariants().catch((error: unknown) => {
+      logger.warn({ err: error }, 'SLA pause gate invariant check could not run');
+    });
     // Only once the server is up, so a failed start never leaves a sweep running.
     if (slaSweep) {
       slaSweep.start();
