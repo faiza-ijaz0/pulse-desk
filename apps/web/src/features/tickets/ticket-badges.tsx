@@ -10,6 +10,7 @@ import {
   ArrowDown,
   ArrowUp,
   CircleCheck,
+  CirclePause,
   ChevronsUp,
   Hourglass,
   Minus,
@@ -82,6 +83,8 @@ const SLA_STATUS: Record<Exclude<SlaStatus, 'none'>, SlaLook> = {
   first_response_breached: { label: 'Reply breached', tone: 'danger', icon: AlarmClockOff },
   resolution_breached: { label: 'Resolution breached', tone: 'danger', icon: AlarmClockOff },
   met: { label: 'SLA met', tone: 'success', icon: CircleCheck },
+  // Resolution paused while PENDING, nothing else running (the details show when it began).
+  paused: { label: 'SLA paused', tone: 'info', icon: CirclePause },
 };
 
 /** The overall states' names, as the badges show them (plus "No SLA"), for legends and lists. */
@@ -95,6 +98,7 @@ const SLA_TARGET: Record<Exclude<SlaTargetState, 'none'>, SlaLook> = {
   at_risk: { label: 'At risk', tone: 'warning', icon: Hourglass },
   breached: { label: 'Breached', tone: 'danger', icon: AlarmClockOff },
   met: { label: 'Met', tone: 'success', icon: CircleCheck },
+  paused: { label: 'Paused', tone: 'info', icon: CirclePause },
 };
 
 function SlaLookBadge({ look }: { look: SlaLook }) {

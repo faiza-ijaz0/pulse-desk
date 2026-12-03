@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { currentPasswordSchema } from './account.ts';
 import { organizationNameSchema } from './auth.ts';
 import { roleSchema } from './roles.ts';
 
@@ -58,3 +59,34 @@ export const memberParamsSchema = z.object({
 
 export const changeMemberRoleRequestSchema = z.object({ role: roleSchema });
 export type ChangeMemberRoleRequest = z.infer<typeof changeMemberRoleRequestSchema>;
+
+/* ─── Organization lifecycle ────────────────────────────────────────────────── */
+// `POST /organization/leave` has no body: who leaves, and which organization, come from the
+// session. The two requests below are strict, so a body naming an organization (or anything
+// else) is refused rather than ignored.
+
+/**
+ * `POST /organization/transfer-ownership`: an owner makes another member of the active
+ * organization (an admin or agent) the owner and becomes an admin. `userId` names the
+ * target only; it is checked against the session's organization, never used to authorize.
+ */
+export const transferOwnershipRequestSchema = z.strictObject({
+  userId: z.uuid({ error: 'Choose a member' }),
+  currentPassword: currentPasswordSchema(),
+});
+export type TransferOwnershipRequest = z.infer<typeof transferOwnershipRequestSchema>;
+
+/**
+ * `DELETE /organization`: deletes the active organization and all of its data. The name must
+ * be typed exactly as it is now (surrounding spaces ignored, case kept); the API compares it
+ * with the stored name under the deletion lock.
+ */
+export const deleteOrganizationRequestSchema = z.strictObject({
+  confirmationName: z
+    .string({ error: 'Type the organization’s name to confirm' })
+    .trim()
+    .min(1, 'Type the organization’s name to confirm')
+    .max(200, 'That isn’t the organization’s name'),
+  currentPassword: currentPasswordSchema(),
+});
+export type DeleteOrganizationRequest = z.infer<typeof deleteOrganizationRequestSchema>;

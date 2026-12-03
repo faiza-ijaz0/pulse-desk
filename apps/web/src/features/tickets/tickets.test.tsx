@@ -33,6 +33,7 @@ function ticket(number: number, overrides: Partial<TicketSummary> = {}): TicketS
     closedAt: null,
     firstResponseBreachedAt: null,
     resolutionBreachedAt: null,
+    slaPausedAt: null,
     sla: { status: 'none', firstResponse: 'none', resolution: 'none' },
     createdAt: '2026-10-20T08:00:00.000Z',
     updatedAt: '2026-10-20T09:00:00.000Z',
@@ -469,6 +470,106 @@ describe('SLA status', () => {
       ['SLA: SLA met'],
       [],
     ]);
+  });
+
+  it('shows a paused ticket as paused in the inbox', async () => {
+    inboxApi({
+      'GET /api/v1/tickets': json(
+        page([
+          ticket(2, {
+            status: 'PENDING',
+            slaPausedAt: '2026-10-20T08:20:00.000Z',
+            ...sla('paused', 'met', 'paused'),
+          }),
+          // A first reply still owed keeps a paused ticket on track (overallStatus).
+          ticket(1, {
+            status: 'PENDING',
+            slaPausedAt: '2026-10-20T08:20:00.000Z',
+            ...sla('on_track', 'on_track', 'paused'),
+          }),
+        ]),
+      ),
+    });
+    renderApp('/tickets');
+
+    const rows = within(await screen.findByRole('list', { name: 'Tickets' })).getAllByRole(
+      'listitem',
+    );
+    expect(rows.map((row) => within(row).getByText(/^SLA:/).parentElement?.textContent)).toEqual([
+      'SLA: SLA paused',
+      'SLA: On track',
+    ]);
+  });
+
+  it('shows a paused resolution with the time the pause began', async () => {
+    mockApi({
+      routes: {
+        'GET /api/v1/tickets/12': json({
+          ...DETAIL,
+          ticket: {
+            ...DETAIL.ticket,
+            firstResponseDueAt: '2026-10-20T08:30:00.000Z',
+            firstRespondedAt: '2026-10-20T08:15:00.000Z',
+            resolutionDueAt: '2026-10-20T12:00:00.000Z',
+            slaPausedAt: '2026-10-20T08:21:00.000Z',
+            ...sla('paused', 'met', 'paused'),
+          },
+        }),
+      },
+    });
+    renderApp('/tickets/12');
+
+    const details = await screen.findByRole('region', { name: 'Details' });
+    const property = (label: string) =>
+      within(details).getByText(label, { selector: 'dt' }).nextElementSibling as HTMLElement;
+    expect(property('SLA').textContent).toBe('SLA: SLA paused');
+    expect(property('Resolution due').textContent).toMatch(/SLA: Paused$/);
+    expect(within(property('Paused since')).getByRole('time')).toHaveAttribute(
+      'datetime',
+      '2026-10-20T08:21:00.000Z',
+    );
+  });
+
+  it('shows no pause time when the resolution is not paused', async () => {
+    mockApi({
+      routes: {
+        // Pending but overdue before the pause began: breached, so the pause start is moot.
+        'GET /api/v1/tickets/12': json({
+          ...DETAIL,
+          ticket: {
+            ...DETAIL.ticket,
+            resolutionDueAt: '2026-10-20T08:10:00.000Z',
+            slaPausedAt: '2026-10-20T08:21:00.000Z',
+            ...sla('resolution_breached', 'none', 'breached'),
+          },
+        }),
+        'GET /api/v1/tickets/13': json({
+          ...DETAIL,
+          ticket: {
+            ...DETAIL.ticket,
+            number: 13,
+            status: 'OPEN',
+            resolutionDueAt: '2026-10-20T12:00:00.000Z',
+            ...sla('on_track', 'none', 'on_track'),
+          },
+        }),
+      },
+    });
+    const { router } = renderApp('/tickets/12');
+
+    const details = await screen.findByRole('region', { name: 'Details' });
+    expect(
+      within(details).getByText('SLA', { selector: 'dt' }).nextElementSibling?.textContent,
+    ).toBe('SLA: Resolution breached');
+    expect(within(details).queryByText('Paused since')).not.toBeInTheDocument();
+
+    await router.navigate('/tickets/13');
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole('region', { name: 'Details' })).getByText('Open'),
+      ).toBeInTheDocument(),
+    );
+    expect(screen.queryByText('Paused since')).not.toBeInTheDocument();
   });
 
   it('shows the overall state and each target’s state beside its due date', async () => {

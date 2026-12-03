@@ -31,6 +31,7 @@ import {
   useUpdateTag,
 } from './api';
 import { AutoCloseCard } from './auto-close-card';
+import { OrganizationLifecycleCard } from './organization-lifecycle-card';
 
 /** A field-level message for a refused name: validation errors and conflicts included. */
 function fieldMessage(error: unknown): string {
@@ -419,7 +420,7 @@ export function SettingsPage() {
     <>
       <PageHeader
         title="Settings"
-        description="Your organization’s profile, auto-close and ticket tags."
+        description="Your organization’s profile, auto-close, ticket tags, and leaving or deleting it."
       />
       {!(canEditProfile && canManageTags) && (
         <Alert tone="info" title="View only" className="mb-4">
@@ -432,6 +433,9 @@ export function SettingsPage() {
           <AutoCloseCard canEdit={canEditProfile} />
         </div>
         <TagsCard canManage={canManageTags} />
+      </div>
+      <div className="mt-5">
+        <OrganizationLifecycleCard />
       </div>
     </>
   );

@@ -137,6 +137,7 @@ const SLA_ORDER = [
   'first_response_breached',
   'at_risk',
   'on_track',
+  'paused',
   'met',
   'none',
 ] as const satisfies readonly SlaStatus[];
@@ -147,6 +148,7 @@ const SLA_SEGMENT: Record<SlaStatus, string> = {
   at_risk: 'bg-warning',
   on_track: 'bg-info',
   met: 'bg-success',
+  paused: 'bg-info/40',
   none: 'bg-border-strong',
 };
 

@@ -14,9 +14,10 @@ import {
 import { Dialog as DialogPrimitive } from 'radix-ui';
 import { useId, useMemo, useState, type KeyboardEvent } from 'react';
 import { useNavigate } from 'react-router';
-import { NAV_ITEMS } from '@/app/navigation';
+import { ACCOUNT_NAV_ITEM, NAV_ITEMS, canSeeNavItem } from '@/app/navigation';
 import { overlayStyles } from '@/components/ui/dialog';
 import { Kbd } from '@/components/ui/misc';
+import { useActiveSession } from '@/features/auth/session';
 import { apiRequest } from '@/lib/api-client';
 import { useTheme, type ThemePreference } from '@/lib/theme';
 import { useDebouncedValue } from '@/lib/use-debounced-value';
@@ -88,21 +89,24 @@ export function CommandPalette({
 function PaletteBody({ onClose }: { onClose: () => void }) {
   const navigate = useNavigate();
   const { setPreference, preference } = useTheme();
+  const role = useActiveSession().activeOrganization.role;
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const listId = useId();
 
   const commands = useMemo<Command[]>(
     () => [
-      ...NAV_ITEMS.map((item) => ({
-        id: `nav:${item.to}`,
-        group: 'Navigate' as const,
-        label: item.label,
-        ...(item.status === 'planned' && { hint: item.phase ?? 'Planned' }),
-        icon: item.icon,
-        keywords: `${item.label} ${item.summary} go open page`,
-        run: () => void navigate(item.to),
-      })),
+      ...[...NAV_ITEMS, ACCOUNT_NAV_ITEM]
+        .filter((item) => canSeeNavItem(item, role))
+        .map((item) => ({
+          id: `nav:${item.to}`,
+          group: 'Navigate' as const,
+          label: item.label,
+          ...(item.status === 'planned' && { hint: item.phase ?? 'Planned' }),
+          icon: item.icon,
+          keywords: `${item.label} ${item.summary} go open page`,
+          run: () => void navigate(item.to),
+        })),
       ...THEME_COMMANDS.filter((t) => t.value !== preference).map((t) => ({
         id: `theme:${t.value}`,
         group: 'Preferences' as const,
@@ -112,7 +116,7 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
         run: () => setPreference(t.value),
       })),
     ],
-    [navigate, preference, setPreference],
+    [navigate, preference, setPreference, role],
   );
 
   const text = useDebouncedValue(searchableText(query), SEARCH_DELAY_MS);

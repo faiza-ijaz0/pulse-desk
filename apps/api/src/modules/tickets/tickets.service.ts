@@ -27,6 +27,7 @@ import type {
   TicketSummaryRow,
   TicketsRepository,
 } from './tickets.repository.ts';
+import { pausedMsOf } from './tickets.repository.ts';
 
 const iso = (date: Date | null) => date?.toISOString() ?? null;
 
@@ -53,7 +54,9 @@ export function toSummary(row: TicketSummaryRow, now: Date): TicketSummary {
     closedAt: iso(row.closedAt),
     firstResponseBreachedAt: iso(row.firstResponseBreachedAt),
     resolutionBreachedAt: iso(row.resolutionBreachedAt),
-    sla: evaluateSla(row, now),
+    slaPausedAt: iso(row.slaPausedAt),
+    // The stored BIGINT pause total becomes a number for evaluateSla; it isn't part of the DTO.
+    sla: evaluateSla({ ...row, slaPausedMs: pausedMsOf(row.slaPausedMs) }, now),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };

@@ -1,4 +1,4 @@
-import { Keyboard, LogOut, Menu, Monitor, Moon, Search, Sun } from 'lucide-react';
+import { CircleUser, Keyboard, LogOut, Menu, Monitor, Moon, Search, Sun } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router';
 import { findNavItem } from '@/app/navigation';
 import { Button } from '@/components/ui/button';
@@ -85,6 +85,10 @@ function ProfileMenu({ onShowShortcuts }: { onShowShortcuts: () => void }) {
           </p>
         </div>
         <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={() => void navigate('/account')}>
+          <CircleUser aria-hidden="true" />
+          Account settings
+        </DropdownMenuItem>
         <DropdownMenuItem onSelect={onShowShortcuts}>
           <Keyboard aria-hidden="true" />
           Keyboard shortcuts

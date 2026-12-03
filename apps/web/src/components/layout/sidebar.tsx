@@ -1,9 +1,10 @@
 import { motion } from 'framer-motion';
 import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { NavLink } from 'react-router';
-import { NAV_GROUPS, type NavItem } from '@/app/navigation';
+import { NAV_GROUPS, canSeeNavItem, type NavItem } from '@/app/navigation';
 import { Kbd } from '@/components/ui/misc';
 import { Tooltip } from '@/components/ui/tooltip';
+import { useActiveSession } from '@/features/auth/session';
 import { cn } from '@/lib/utils';
 import { ApiStatus } from './api-status';
 import { BrandMark, BrandWordmark } from './brand';
@@ -98,9 +99,16 @@ export function SidebarNav({
   indicatorId: string;
   onNavigate?: () => void;
 }) {
+  const { activeOrganization } = useActiveSession();
+  // Only what this role may use (the API enforces the same permissions regardless).
+  const groups = NAV_GROUPS.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => canSeeNavItem(item, activeOrganization.role)),
+  })).filter((group) => group.items.length > 0);
+
   return (
     <nav aria-label="Main" className="relative flex-1 overflow-y-auto px-3 py-2">
-      {NAV_GROUPS.map((group) => (
+      {groups.map((group) => (
         <div key={group.label} className="mb-4 last:mb-0">
           {collapsed ? (
             <div className="mx-auto mb-2 h-px w-5 bg-border" aria-hidden="true" />

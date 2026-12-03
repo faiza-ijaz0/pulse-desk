@@ -35,6 +35,10 @@ function scopedTo(client: TransactionClient, organizationId: string) {
       return client.membership.count({ where: { organizationId, role: 'OWNER' } });
     },
 
+    countMembers(): Promise<number> {
+      return client.membership.count({ where: { organizationId } });
+    },
+
     updateRole(userId: string, role: Role): Promise<MemberRow> {
       return client.membership.update({ where: key(userId), data: { role }, select: memberSelect });
     },
@@ -82,7 +86,7 @@ function scopedTo(client: TransactionClient, organizationId: string) {
      */
     async revokeInvitationsBy(
       inviterUserId: string,
-      reason: 'inviter_removed' | 'inviter_demoted',
+      reason: 'inviter_removed' | 'inviter_demoted' | 'inviter_left',
       at: Date,
       entry: MemberAudit,
     ): Promise<number> {
@@ -138,7 +142,41 @@ function scopedTo(client: TransactionClient, organizationId: string) {
 export type ScopedMembersRepository = ReturnType<typeof scopedTo>;
 
 export function createMembersRepository(db: Database) {
+  /**
+   * withMemberLock for several members at once (an ownership transfer locks both sides):
+   * their membership rows in user-ID order, then the organization row. The same order as
+   * every other writer, so two transfers, or a transfer and a removal, wait for each other
+   * instead of deadlocking.
+   */
+  function withMembersLock<T>(
+    organizationId: string,
+    targets: { userId: string; mode: 'update' | 'no key update' }[],
+    fn: (members: ScopedMembersRepository) => Promise<T>,
+  ): Promise<T> {
+    const ordered = [...targets].sort((a, b) => (a.userId < b.userId ? -1 : 1));
+    return withTransactionRetry(() =>
+      db.$transaction(async (tx) => {
+        for (const target of ordered) {
+          if (target.mode === 'update') {
+            await tx.$queryRaw`
+              SELECT 1 FROM "Membership"
+              WHERE "organizationId" = ${organizationId}::uuid AND "userId" = ${target.userId}::uuid
+              FOR UPDATE`;
+          } else {
+            await tx.$queryRaw`
+              SELECT 1 FROM "Membership"
+              WHERE "organizationId" = ${organizationId}::uuid AND "userId" = ${target.userId}::uuid
+              FOR NO KEY UPDATE`;
+          }
+        }
+        await tx.$queryRaw`SELECT 1 FROM "Organization" WHERE "id" = ${organizationId}::uuid FOR UPDATE`;
+        return fn(scopedTo(tx, organizationId));
+      }),
+    );
+  }
+
   return {
+    withMembersLock,
     list(organizationId: string): Promise<MemberRow[]> {
       return db.membership.findMany({
         where: { organizationId },
@@ -163,23 +201,7 @@ export function createMembersRepository(db: Database) {
       target: { userId: string; mode: 'update' | 'no key update' },
       fn: (members: ScopedMembersRepository) => Promise<T>,
     ): Promise<T> {
-      return withTransactionRetry(() =>
-        db.$transaction(async (tx) => {
-          if (target.mode === 'update') {
-            await tx.$queryRaw`
-              SELECT 1 FROM "Membership"
-              WHERE "organizationId" = ${organizationId}::uuid AND "userId" = ${target.userId}::uuid
-              FOR UPDATE`;
-          } else {
-            await tx.$queryRaw`
-              SELECT 1 FROM "Membership"
-              WHERE "organizationId" = ${organizationId}::uuid AND "userId" = ${target.userId}::uuid
-              FOR NO KEY UPDATE`;
-          }
-          await tx.$queryRaw`SELECT 1 FROM "Organization" WHERE "id" = ${organizationId}::uuid FOR UPDATE`;
-          return fn(scopedTo(tx, organizationId));
-        }),
-      );
+      return withMembersLock(organizationId, [target], fn);
     },
   };
 }

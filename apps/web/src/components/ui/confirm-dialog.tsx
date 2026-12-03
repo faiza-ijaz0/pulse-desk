@@ -7,6 +7,9 @@ import { overlayStyles } from './dialog';
 /**
  * Confirmation for a destructive action (role="alertdialog"). Focus starts on Cancel, the
  * dialog stays open while the action runs, and an error is shown inside it.
+ *
+ * Pass the opening button as `trigger`: Radix returns focus to the dialog's trigger when it
+ * closes, so without one, keyboard focus falls to the page after Escape or Cancel.
  */
 export function ConfirmDialog({
   open,
@@ -17,18 +20,26 @@ export function ConfirmDialog({
   pending,
   error,
   onConfirm,
+  trigger,
+  notice,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
+  /** Rendered inside a paragraph: text and inline content only. */
   description: ReactNode;
+  /** Optional block content below the description, such as a warning Alert. */
+  notice?: ReactNode;
   confirmLabel: string;
   pending: boolean;
   error?: string | undefined;
   onConfirm: () => void;
+  /** The button that opens the dialog; focus returns to it when the dialog closes. */
+  trigger?: ReactNode;
 }) {
   return (
     <AlertDialog.Root open={open} onOpenChange={(next) => !pending && onOpenChange(next)}>
+      {trigger && <AlertDialog.Trigger asChild>{trigger}</AlertDialog.Trigger>}
       <AlertDialog.Portal>
         <AlertDialog.Overlay className={overlayStyles} />
         <AlertDialog.Content
@@ -44,6 +55,7 @@ export function ConfirmDialog({
               {description}
             </AlertDialog.Description>
           </div>
+          {notice}
           {error && (
             <p
               role="alert"

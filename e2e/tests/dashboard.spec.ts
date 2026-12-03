@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Request, type Response } from '@playwright/test';
 import { expectNoA11yViolations } from '../support/a11y.ts';
 import { signUp, uniqueEmail } from '../support/users.ts';
 
@@ -49,16 +49,44 @@ async function createTickets(page: Page, subjects: string[], baseURL: string) {
   }
 }
 
-/** Opens the dashboard and returns the summary the page rendered. */
+/**
+ * Opens the dashboard and returns the summary the page rendered.
+ *
+ * Only a request the new document made counts. The page is often already on /dashboard
+ * (sign-up lands there), and that document's own summary request can answer after this wait
+ * starts but before `goto` replaces the document. Its body is then discarded with the old
+ * page, and `res.json()` fails. So requests are counted only once the navigation's document
+ * response has arrived: the new document can't send anything earlier, and the old one is
+ * being replaced.
+ */
 async function openDashboard(page: Page): Promise<DashboardSummary> {
-  const response = page.waitForResponse(
-    (res) => res.url().endsWith('/api/v1/dashboard') && res.request().method() === 'GET',
-  );
-  await page.goto('/dashboard');
-  const res = await response;
-  expect(res.status()).toBe(200);
-  await expect(page.getByText('Live', { exact: true })).toBeVisible();
-  return (await res.json()) as DashboardSummary;
+  let documentArrived = false;
+  const fromNewDocument = new WeakSet<Request>();
+  const onRequest = (req: Request) => {
+    if (documentArrived) fromNewDocument.add(req);
+  };
+  const onResponse = (res: Response) => {
+    const req = res.request();
+    if (req.isNavigationRequest() && req.frame() === page.mainFrame()) documentArrived = true;
+  };
+  page.on('request', onRequest);
+  page.on('response', onResponse);
+  try {
+    const response = page.waitForResponse(
+      (res) =>
+        fromNewDocument.has(res.request()) &&
+        res.url().endsWith('/api/v1/dashboard') &&
+        res.request().method() === 'GET',
+    );
+    await page.goto('/dashboard');
+    const res = await response;
+    expect(res.status()).toBe(200);
+    await expect(page.getByText('Live', { exact: true })).toBeVisible();
+    return (await res.json()) as DashboardSummary;
+  } finally {
+    page.off('request', onRequest);
+    page.off('response', onResponse);
+  }
 }
 
 function card(page: Page, heading: string) {

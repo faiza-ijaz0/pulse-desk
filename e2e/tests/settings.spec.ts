@@ -1,6 +1,6 @@
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import { expectNoA11yViolations } from '../support/a11y.ts';
-import { signUp, uniqueEmail } from '../support/users.ts';
+import { E2E_PASSWORD, signUp, uniqueEmail } from '../support/users.ts';
 
 const ORGANIZATION_API = '**/api/v1/organization';
 
@@ -208,6 +208,49 @@ test.describe('auto-close settings', () => {
     await expect(card.getByRole('definition')).toHaveText(['On', '4 days']);
     await expectNoA11yViolations(page);
 
+    await page.context().close();
+  });
+});
+
+test.describe('organization lifecycle', () => {
+  test('the leave and delete dialogs are accessible in light and dark mode', async ({
+    browser,
+  }) => {
+    const page = await ownerPage(browser, 'Lifecycle A11y Org');
+    const card = page.getByRole('region', { name: 'Danger zone' });
+    for (const theme of ['light', 'dark'] as const) {
+      await switchTheme(page, theme);
+      await card.getByRole('button', { name: 'Delete organization' }).click();
+      const dialog = page.getByRole('dialog', { name: /^Delete Lifecycle A11y Org/ });
+      await expect(dialog).toBeVisible();
+      await expectNoA11yViolations(page);
+      await page.keyboard.press('Escape');
+      await expect(dialog).toBeHidden();
+      await expect(card.getByRole('button', { name: 'Delete organization' })).toBeFocused();
+
+      await card.getByRole('button', { name: 'Leave organization' }).click();
+      await expect(page.getByRole('alertdialog')).toBeVisible();
+      await expectNoA11yViolations(page);
+      await page.getByRole('button', { name: 'Cancel' }).click();
+    }
+    await page.context().close();
+  });
+
+  test('an owner deletes their organization with its name and password', async ({ browser }) => {
+    const page = await ownerPage(browser, 'Lifecycle Delete Org');
+    const card = page.getByRole('region', { name: 'Danger zone' });
+    await card.getByRole('button', { name: 'Delete organization' }).click();
+    const dialog = page.getByRole('dialog', { name: /^Delete Lifecycle Delete Org/ });
+    const submit = dialog.getByRole('button', { name: 'Delete organization' });
+    await expect(submit).toBeDisabled();
+    await dialog.getByRole('textbox', { name: /to confirm/i }).fill('Lifecycle Delete Org');
+    await dialog.getByLabel('Your current password').fill(E2E_PASSWORD);
+    await submit.click();
+
+    // Its only organization is gone: the account stays signed in without one.
+    await expect(page.getByText('No organization access')).toBeVisible();
+    await page.reload();
+    await expect(page.getByText('No organization access')).toBeVisible();
     await page.context().close();
   });
 });

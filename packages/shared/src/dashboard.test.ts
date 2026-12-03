@@ -14,6 +14,7 @@ const EMPTY = {
     active: {
       none: 0,
       met: 0,
+      paused: 0,
       on_track: 0,
       at_risk: 0,
       first_response_breached: 0,

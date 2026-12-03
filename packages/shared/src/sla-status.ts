@@ -3,15 +3,29 @@ import { z } from 'zod';
 // The SLA states as data, shared by `evaluateSla` (sla.ts) and the API contract (tickets.ts).
 // This module imports nothing from either, so both can depend on it without an import cycle.
 
-/** One target at one moment (see `evaluateSla`). */
-export const SLA_TARGET_STATES = ['none', 'on_track', 'at_risk', 'met', 'breached'] as const;
+/**
+ * One target at one moment (see `evaluateSla`). `paused`: the resolution clock is stopped
+ * while the ticket is PENDING, its remaining time frozen; first response never pauses.
+ */
+export const SLA_TARGET_STATES = [
+  'none',
+  'on_track',
+  'at_risk',
+  'paused',
+  'met',
+  'breached',
+] as const;
 export const slaTargetStateSchema = z.enum(SLA_TARGET_STATES);
 export type SlaTargetState = z.infer<typeof slaTargetStateSchema>;
 
-/** The ticket's overall SLA state: the most urgent of its two targets, a breach first. */
+/**
+ * The ticket's overall SLA state: the most urgent of its two targets, a breach first. `paused`
+ * only when nothing is running: resolution is paused and first response is met or has no target.
+ */
 export const SLA_STATUSES = [
   'none',
   'met',
+  'paused',
   'on_track',
   'at_risk',
   'first_response_breached',

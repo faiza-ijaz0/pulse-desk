@@ -1,5 +1,6 @@
-import type { Request, Response } from 'express';
+import type { Request, RequestHandler, Response } from 'express';
 import { rateLimit } from 'express-rate-limit';
+import { getAuth } from '../auth-context.ts';
 import { sendProblem } from '../problem.ts';
 
 // All limiters use the in-process memory store, which is correct for a single API instance.
@@ -72,4 +73,50 @@ export function authRateLimits(limitPer15Minutes: number) {
       rateLimit({ ...common, identifier: 'invitation-ip', skipSuccessfulRequests: true }),
     ],
   };
+}
+
+/**
+ * Account self-service writes (`/account/*`): every attempt counts, per client IP **and**
+ * per signed-in user, so neither many accounts behind one address nor one account spread
+ * over many addresses gets a larger budget. Mount after requireAuth: the user ID comes from
+ * the validated session, never from the request. Fresh stores per call, as above.
+ */
+export function accountRateLimits(limitPer15Minutes: number): RequestHandler[] {
+  return perIpAndUser('account', limitPer15Minutes, false);
+}
+
+/**
+ * Failed password changes, per client IP **and** per signed-in user, at the sign-in budget
+ * (RATE_LIMIT_AUTH_PER_15_MINUTES): the endpoint checks the current password, so it must
+ * not be a faster password-guessing oracle than login. Successful changes don't count.
+ * Applied in addition to accountRateLimits, never instead of it.
+ */
+export function passwordChangeRateLimits(failuresPer15Minutes: number): RequestHandler[] {
+  return perIpAndUser('password-change', failuresPer15Minutes, true);
+}
+
+function perIpAndUser(
+  name: string,
+  limitPer15Minutes: number,
+  skipSuccessfulRequests: boolean,
+): RequestHandler[] {
+  const common = {
+    windowMs: AUTH_WINDOW_MS,
+    limit: limitPer15Minutes,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    handler: rateLimitedProblem,
+    skipSuccessfulRequests,
+  } as const;
+  return [
+    rateLimit({ ...common, identifier: `${name}-ip` }),
+    rateLimit({
+      ...common,
+      identifier: `${name}-user`,
+      // requireAuth runs first, so a missing session is a wiring bug; skip rather than
+      // pool every such request under one key.
+      skip: (req) => getAuth(req) === undefined,
+      keyGenerator: (req) => `user:${getAuth(req)?.user.id ?? ''}`,
+    }),
+  ];
 }

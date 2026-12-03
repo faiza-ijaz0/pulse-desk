@@ -88,6 +88,9 @@ test('creates a ticket, works it, and stays accessible', async ({ browser }) => 
     await page.evaluate((value) => localStorage.setItem('pulsedesk-theme', value), theme);
     await page.reload();
     await expect(thread.getByText('Duplicate capture in Stripe.')).toBeVisible();
+    // M8: PENDING with the first reply sent, so only the paused resolution clock is left.
+    await expect(details.getByText('SLA paused')).toBeVisible();
+    await expect(details.getByText('Paused since')).toBeVisible();
     await expectNoA11yViolations(page);
   }
 
@@ -95,6 +98,7 @@ test('creates a ticket, works it, and stays accessible', async ({ browser }) => 
   await page.goto('/tickets');
   const row = page.getByRole('listitem').filter({ hasText: 'Card charged twice' });
   await expect(row.getByText('Pending')).toBeVisible();
+  await expect(row.getByText('SLA paused')).toBeVisible();
 
   // Phone width: no horizontal overflow on the working ticket.
   await page.setViewportSize({ width: 390, height: 844 });

@@ -1,6 +1,7 @@
 import { Prisma, type Database, type TicketEventType } from '@pulsedesk/db';
 import { utcTimestamp as utc } from '../../lib/sql-time.ts';
 import { withTransactionRetry } from '../../lib/transactions.ts';
+import { pausedMsOf } from '../tickets/tickets.repository.ts';
 
 export type SlaSweepTarget = 'firstResponse' | 'resolution';
 
@@ -31,9 +32,15 @@ const lockedSlaSelect = {
   closedAt: true,
   firstResponseBreachedAt: true,
   resolutionBreachedAt: true,
+  slaPausedAt: true,
+  slaPausedMs: true,
 } as const satisfies Prisma.TicketSelect;
 
-export type LockedSlaTicket = Prisma.TicketGetPayload<{ select: typeof lockedSlaSelect }>;
+/** The locked ticket, with the stored BIGINT pause total as a number. Never written back. */
+export type LockedSlaTicket = Omit<
+  Prisma.TicketGetPayload<{ select: typeof lockedSlaSelect }>,
+  'slaPausedMs'
+> & { slaPausedMs: number };
 
 /** Writes on one locked ticket, all inside its organization and its transaction. */
 export type BreachScope = {
@@ -92,6 +99,11 @@ export function createSlaSweepRepository(db: Database) {
           AND "resolutionBreachedAt" IS NULL
           AND ("solvedAt" IS NULL OR "solvedAt" > "resolutionDueAt")
           AND "resolutionDueAt" < ${utc(now)}
+          -- A paused resolution clock (PENDING, paused at or before its due date) can't breach:
+          -- leave it out, so paused tickets never crowd real breaches out of a bounded run.
+          -- One already overdue when its pause began stays a candidate (evaluateSla: breached).
+          AND NOT ("status" = 'PENDING' AND "slaPausedAt" IS NOT NULL
+                   AND "resolutionDueAt" >= "slaPausedAt")
           ${cursor}
         ORDER BY "resolutionDueAt", "id"
         LIMIT ${limit}`;
@@ -122,7 +134,7 @@ export function createSlaSweepRepository(db: Database) {
           if (!ticket) return null;
 
           return fn({
-            ticket,
+            ticket: { ...ticket, slaPausedMs: pausedMsOf(ticket.slaPausedMs) },
             async hasBreachEvent(type) {
               const count = await tx.ticketEvent.count({
                 where: { organizationId, ticketId: id, type },

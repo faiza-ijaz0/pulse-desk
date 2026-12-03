@@ -36,6 +36,7 @@ const durationAverageSchema = z
 const slaStatusCountsSchema = z.object({
   none: count,
   met: count,
+  paused: count,
   on_track: count,
   at_risk: count,
   first_response_breached: count,

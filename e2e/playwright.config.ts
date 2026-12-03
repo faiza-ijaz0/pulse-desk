@@ -80,6 +80,10 @@ export default defineConfig({
         // default (300/min) is outrun by the parallel suite, and the auth one by its sign-ups.
         RATE_LIMIT_GLOBAL_PER_MINUTE: '3000',
         RATE_LIMIT_AUTH_PER_15_MINUTES: '200',
+        // M9: a freshly migrated database starts with the SLA pause gate DORMANT. The suite
+        // exercises the M8 pause ("SLA paused"), so the API activates it at startup
+        // (idempotent; already ACTIVE is a no-op).
+        SLA_PAUSE_GATE_ACTION: 'activate',
       },
     },
     {

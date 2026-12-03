@@ -184,6 +184,7 @@ describe('ticketDetailResponseSchema', () => {
     closedAt: null,
     firstResponseBreachedAt: null,
     resolutionBreachedAt: null,
+    slaPausedAt: null,
     sla: { status: 'none', firstResponse: 'none', resolution: 'none' },
     createdAt: '2026-10-20T08:30:00.000Z',
     updatedAt: '2026-10-20T08:30:00.000Z',

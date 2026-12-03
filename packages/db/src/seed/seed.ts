@@ -25,6 +25,12 @@ export async function seedDatabase(
 
   return db.$transaction(
     async (tx) => {
+      // The SLA pause gate (M9) decides whether seeded PENDING tickets carry a pause start.
+      // Lock order as for the gate's activation: the Ticket table first, then the gate row, so
+      // the gate can't change between reading it here and committing the tickets below
+      // (lockSlaPauseGate explains the lock mode).
+      const pausing = (await lockSlaPauseGate(tx)) === 'ACTIVE';
+
       // Organization deletes cascade through every tenant-scoped table.
       await tx.organization.deleteMany({
         where: { slug: { in: SEED_ORGANIZATIONS.map((o) => o.slug) } },
@@ -47,7 +53,7 @@ export async function seedDatabase(
       let memberships = 0;
       let tickets = 0;
       for (const org of SEED_ORGANIZATIONS) {
-        const result = await seedOrganization(tx, org, userIds, now);
+        const result = await seedOrganization(tx, org, userIds, now, pausing);
         memberships += result.memberships;
         tickets += result.tickets;
       }
@@ -59,8 +65,47 @@ export async function seedDatabase(
         tickets,
       };
     },
-    { timeout: 30_000 },
+    // READ COMMITTED, so the gate read after the table lock sees any activation committed
+    // before the lock was granted (the database default, pinned rather than assumed).
+    { timeout: 30_000, isolationLevel: 'ReadCommitted' },
   );
+}
+
+/** The gate contract this seed understands (SlaPauseGate_contract_version_check). */
+const SLA_PAUSE_CONTRACT_VERSION = 1;
+
+/**
+ * Serializes the seed with the gate's activation and deactivation, then reads the gate. Throws,
+ * rolling the whole seed back, if the gate is missing (migrations not applied) or speaks another
+ * contract: the seed never guesses the gate's state and never changes it.
+ *
+ * Why ROW EXCLUSIVE on "Ticket", taken first (docs/architecture/data-model.md, "SLA pause gate"):
+ * - It conflicts with the EXCLUSIVE lock that activation and deactivation take before touching
+ *   the gate, so neither can change the gate while the seed runs, and the seed can't start its
+ *   writes while either runs. With READ COMMITTED, the gate read below (a later statement) sees
+ *   any change committed before this lock was granted; activation then sees the seeded tickets.
+ * - It does not conflict with ROW SHARE (SELECT … FOR UPDATE) or ROW EXCLUSIVE (INSERT/UPDATE),
+ *   which API ticket writes hold, so it never makes the seed and the API wait on each other at
+ *   the table level. (EXCLUSIVE did: ticket creation locks the Organization row and then needs
+ *   ROW EXCLUSIVE on "Ticket", while an EXCLUSIVE-holding seed would then need that same
+ *   Organization row for its deletes — a deadlock.)
+ * - The seed's own deletes and inserts take ROW EXCLUSIVE anyway, so it is never upgraded.
+ */
+async function lockSlaPauseGate(tx: TransactionClient): Promise<'DORMANT' | 'ACTIVE'> {
+  await tx.$executeRaw`LOCK TABLE "Ticket" IN ROW EXCLUSIVE MODE`;
+  const rows = await tx.$queryRaw<{ state: 'DORMANT' | 'ACTIVE'; contractVersion: number }[]>`
+    SELECT "state"::text AS "state", "contractVersion"
+    FROM "SlaPauseGate" WHERE "id" = 1 FOR SHARE`;
+  const gate = rows[0];
+  if (!gate) {
+    throw new Error('The SLA pause gate is missing: apply the database migrations, then seed.');
+  }
+  if (gate.contractVersion !== SLA_PAUSE_CONTRACT_VERSION) {
+    throw new Error(
+      `The SLA pause gate speaks contract ${gate.contractVersion}; this seed understands ${SLA_PAUSE_CONTRACT_VERSION}.`,
+    );
+  }
+  return gate.state;
 }
 
 function requireId(map: Map<string, string>, key: string, kind: string): string {
@@ -74,6 +119,7 @@ async function seedOrganization(
   org: SeedOrganization,
   userIds: Map<string, string>,
   now: Date,
+  pausing: boolean,
 ): Promise<{ memberships: number; tickets: number }> {
   const organization = await tx.organization.create({
     data: { slug: org.slug, name: org.name, ticketSequence: org.tickets.length },
@@ -134,6 +180,11 @@ async function seedOrganization(
         ? null
         : new Date(openedAt.getTime() + t.firstReplyAfterMinutes * MINUTE);
     const solvedAt = t.status === 'SOLVED' ? new Date(now.getTime() - 60 * MINUTE) : null;
+    // A PENDING ticket's resolution SLA is paused (M8): it went to PENDING with the agent's
+    // reply asking the customer for something, so the pause starts there. Only while the gate
+    // is ACTIVE (M9): a DORMANT gate means no ticket carries a pause start, and activation
+    // stamps PENDING tickets later.
+    const slaPausedAt = pausing && t.status === 'PENDING' ? (firstRespondedAt ?? openedAt) : null;
     const customerId = requireId(customerIds, t.customerEmail, 'customer');
     const assigneeUserId = t.assigneeKey ? requireId(userIds, t.assigneeKey, 'user') : null;
 
@@ -153,6 +204,7 @@ async function seedOrganization(
         resolutionDueAt: new Date(openedAt.getTime() + target.resolutionMinutes * MINUTE),
         firstRespondedAt,
         solvedAt,
+        slaPausedAt,
         createdAt: openedAt,
       },
     });

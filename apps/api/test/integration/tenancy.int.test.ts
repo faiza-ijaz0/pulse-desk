@@ -53,6 +53,7 @@ describe('unauthenticated access', () => {
     ['GET', '/api/v1/organization'],
     ['PATCH', '/api/v1/organization'],
     ['GET', '/api/v1/members'],
+    ['GET', '/api/v1/audit-log'],
     ['PATCH', '/api/v1/members/3f0e6a52-1d7c-4f0e-9a39-5a0a5f7c2b11'],
     ['DELETE', '/api/v1/members/3f0e6a52-1d7c-4f0e-9a39-5a0a5f7c2b11'],
     ['POST', '/api/v1/auth/active-organization'],

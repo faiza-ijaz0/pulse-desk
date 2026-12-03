@@ -1,6 +1,6 @@
-import { Building2, LogOut } from 'lucide-react';
+import { ArrowLeft, Building2, CircleUser, LogOut } from 'lucide-react';
 import type { ReactNode } from 'react';
-import { Navigate, useLocation } from 'react-router';
+import { Link, Navigate, Outlet, useLocation } from 'react-router';
 import { ErrorState } from '@/components/common/states';
 import { BrandMark } from '@/components/layout/brand';
 import { Button } from '@/components/ui/button';
@@ -12,11 +12,20 @@ import { isTransientApiError } from '@/lib/retry';
 import { describeAuthError } from './form-helpers';
 import {
   SessionProvider,
+  SignedInUserProvider,
   useLogout,
   useSessionQuery,
   useSwitchOrganization,
   type ActiveSession,
 } from './session';
+
+/** The account page: the one signed-in page that needs no organization (the API agrees). */
+export const ACCOUNT_PATH = '/account';
+
+/** Whether `pathname` is the account page (a trailing slash is the same page). */
+export function isAccountPath(pathname: string): boolean {
+  return pathname.replace(/\/+$/, '') === ACCOUNT_PATH;
+}
 
 function FullScreen({ children }: { children: ReactNode }) {
   return (
@@ -26,15 +35,14 @@ function FullScreen({ children }: { children: ReactNode }) {
   );
 }
 
+type SignedInSession = NonNullable<ReturnType<typeof useSessionQuery>['data']>;
+
 /**
- * Shown when the user is signed in but no longer belongs to the organization their session
- * points at (they were removed). They pick one of their remaining organizations or sign out.
+ * Shown when the user is signed in without an active organization: they left it, were
+ * removed, or it was deleted. They pick one of their remaining organizations, open their
+ * account settings (which need no organization), or sign out.
  */
-function ChooseOrganization({
-  session,
-}: {
-  session: NonNullable<ReturnType<typeof useSessionQuery>['data']>;
-}) {
+function ChooseOrganization({ session }: { session: SignedInSession }) {
   const switchOrganization = useSwitchOrganization();
   const logout = useLogout();
 
@@ -49,7 +57,7 @@ function ChooseOrganization({
           <CardDescription>
             {session.organizations.length > 0
               ? 'You no longer have access to the organization you were using. Continue in another one.'
-              : `You’re signed in as ${session.user.email}, but you aren’t a member of any organization anymore. Ask an owner to invite you again.`}
+              : `You’re signed in as ${session.user.email}, but you aren’t a member of any organization. To join one, accept an invitation from its owner or an admin. You can still manage your account.`}
           </CardDescription>
         </CardHeader>
         <CardContent className="grid gap-2">
@@ -73,6 +81,13 @@ function ChooseOrganization({
               {organization.name}
             </Button>
           ))}
+          {/* Centred like "Sign out" below: both are account actions, not organizations. */}
+          <Button asChild variant="ghost">
+            <Link to={ACCOUNT_PATH}>
+              <CircleUser aria-hidden="true" />
+              Account settings
+            </Link>
+          </Button>
           <Button variant="ghost" onClick={() => logout.mutate()} loading={logout.isPending}>
             <LogOut aria-hidden="true" />
             Sign out
@@ -80,6 +95,49 @@ function ChooseOrganization({
         </CardContent>
       </Card>
     </FullScreen>
+  );
+}
+
+/**
+ * The account page without an active organization: a minimal frame instead of the app shell,
+ * whose sidebar, search and organization switcher all belong to an organization. Only the
+ * signed-in user is provided, so organization pages can't render here; RequireAuth lets only
+ * the account path through, and the account API needs a session but no organization.
+ */
+function AccountWithoutOrganization({ session }: { session: SignedInSession }) {
+  const logout = useLogout();
+  return (
+    <SignedInUserProvider user={session.user}>
+      <div className="min-h-dvh">
+        <header className="flex items-center justify-between gap-3 border-b border-border px-4 py-3 md:px-6">
+          <div className="flex items-center gap-3">
+            <BrandMark />
+            <Button asChild variant="ghost" size="sm">
+              <Link to="/">
+                <ArrowLeft aria-hidden="true" />
+                {session.organizations.length > 0 ? 'Choose an organization' : 'Back'}
+              </Link>
+            </Button>
+          </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => logout.mutate()}
+            loading={logout.isPending}
+          >
+            <LogOut aria-hidden="true" />
+            Sign out
+          </Button>
+        </header>
+        <main
+          id="main"
+          tabIndex={-1}
+          className="mx-auto w-full max-w-[1400px] px-4 py-6 focus:outline-none md:px-6 lg:px-8 lg:py-8"
+        >
+          <Outlet />
+        </main>
+      </div>
+    </SignedInUserProvider>
   );
 }
 
@@ -161,7 +219,13 @@ export function RequireAuth({ children }: { children: ReactNode }) {
   }
 
   const { activeOrganization } = session.data;
-  if (activeOrganization === null) return <ChooseOrganization session={session.data} />;
+  if (activeOrganization === null) {
+    // The account page needs no organization; everything else does.
+    if (isAccountPath(location.pathname)) {
+      return <AccountWithoutOrganization session={session.data} />;
+    }
+    return <ChooseOrganization session={session.data} />;
+  }
 
   const active: ActiveSession = { ...session.data, activeOrganization };
   return <SessionProvider session={active}>{children}</SessionProvider>;

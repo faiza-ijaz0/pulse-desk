@@ -108,15 +108,18 @@ export class EmailTakenError extends AppError {
 }
 
 export class LastOwnerError extends AppError {
-  constructor() {
-    super({
-      status: 409,
-      code: 'LAST_OWNER',
-      title: 'Organization needs an owner',
-      detail: 'Every organization must keep at least one owner. Promote another member first.',
-    });
+  constructor(
+    detail = 'Every organization must keep at least one owner. Promote another member first.',
+  ) {
+    super({ status: 409, code: 'LAST_OWNER', title: 'Organization needs an owner', detail });
   }
 }
+
+/** Leaving as the last owner while others remain, or as the only member. */
+export const LAST_OWNER_LEAVING =
+  'You’re the only owner. Transfer ownership to another member before you leave.';
+export const ONLY_MEMBER_LEAVING =
+  'You’re the only member of this organization. Delete the organization instead of leaving it.';
 
 export class InvalidStatusTransitionError extends AppError {
   constructor(detail: string) {
