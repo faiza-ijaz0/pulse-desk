@@ -405,6 +405,21 @@ describe('organizations service: delete', () => {
   });
 });
 
+describe('organizations service: update', () => {
+  it('answers NO_ACTIVE_ORGANIZATION when the organization was deleted meanwhile', async () => {
+    const repository = {
+      findById: () => Promise.resolve(null),
+      // What the repository returns when its row lock finds no organization.
+      update: () => Promise.resolve(null),
+      delete: () => Promise.reject(new Error('unused')),
+    } as unknown as OrganizationsRepository;
+    const service = createOrganizationsService({ repository });
+    await expect(
+      service.update(tenantOf(randomUUID(), 'ADMIN'), { name: 'Renamed' }, META),
+    ).rejects.toMatchObject({ status: 403, code: 'NO_ACTIVE_ORGANIZATION' });
+  });
+});
+
 /* ─── HTTP layer ────────────────────────────────────────────────────────────── */
 
 function httpSetup(role: Role, options: { failureLimit?: number } = {}) {

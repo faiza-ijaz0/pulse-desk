@@ -10,6 +10,7 @@ import {
 import type { TenantContext } from '../../http/auth-context.ts';
 import {
   InvalidStatusTransitionError,
+  NoActiveOrganizationError,
   NotFoundError,
   TicketClosedError,
   ValidationError,
@@ -100,6 +101,8 @@ export function createTicketWrites({
       return repository.write(tenant.organizationId, async (scope) => {
         // Validate before taking a number, so a rejected request leaves no gap.
         await assertReferencesExist(scope, input);
+        // Deleted since this request's tenant check: answer as any later request would.
+        if (!(await scope.organizationExists())) throw new NoActiveOrganizationError();
         const now = clock.now();
         const customer = await scope.upsertCustomer(input.customer.email, input.customer.name);
         const sla = await scope.defaultSlaTarget(input.priority);

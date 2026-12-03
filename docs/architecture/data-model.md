@@ -550,6 +550,13 @@ Consequences, each covered by a coordinated test in `concurrency.int.test.ts`:
   existing writers disagree with each other on membership-vs-team order (ticket writes lock
   members then teams; adding a team member locks the team then the member), so deletion can still
   meet one of them in a deadlock; PostgreSQL aborts one side and the bounded retry re-runs it.
+- Ticket creation locks the Organization row `FOR KEY SHARE` after validating its references and
+  before its first insert, the lock each insert's foreign-key check takes anyway (it conflicts
+  only with `FOR UPDATE`, so concurrent creations don't block each other). A creation that
+  arrives while a deletion holds the row waits, then finds no organization and answers 403
+  `NO_ACTIVE_ORGANIZATION`, like any later request, instead of retrying into a foreign-key
+  violation. A rename that waits behind a deletion gets the same answer. (Covered by coordinated
+  tests in `organization-lifecycle.int.test.ts`.)
 - The SLA pause gate's activation and deactivation take `LOCK TABLE "Ticket" IN EXCLUSIVE
 MODE` first and the gate row second; ticket status writes lock their ticket row first and only
   then read the gate (no lock). Nothing locks the gate row and then touches tickets, so there is

@@ -473,6 +473,51 @@ describe('DELETE /organization', () => {
 
 /* ─── Races ─────────────────────────────────────────────────────────────────── */
 
+/**
+ * Resolves once a session in this database is blocked on a lock while running a statement that
+ * matches `statement` (an ILIKE pattern), so a test knows which request is waiting, and where.
+ * Polls pg_stat_activity; no fixed sleeps.
+ */
+async function blockedOn(statement: string, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const [row] = await db.$queryRaw<{ n: number }[]>`
+      SELECT count(*)::int AS n FROM pg_stat_activity
+      WHERE datname = current_database() AND wait_event_type = 'Lock'
+        AND query ILIKE ${statement}`;
+    if ((row?.n ?? 0) > 0) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  throw new Error(`No session became blocked on a statement like ${statement}`);
+}
+
+/**
+ * Holds `ticketId` FOR KEY SHARE in a transaction of its own until `release()`. A deletion of
+ * its organization then takes all of its locks, the Organization row included, deletes that
+ * row and waits in the cascade, which must delete this ticket (FOR UPDATE): a deletion caught
+ * after its organization lock, before its commit. `release()` is idempotent; `done` settles
+ * once the transaction has ended and the lock is gone.
+ */
+async function holdTicket(ticketId: string) {
+  let release: () => void = () => undefined;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let locked: () => void = () => undefined;
+  const isLocked = new Promise<void>((resolve) => (locked = resolve));
+  const done = db.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "Ticket" WHERE "id" = ${ticketId}::uuid FOR KEY SHARE`;
+      locked();
+      await released;
+    },
+    { timeout: 30_000 },
+  );
+  // Fails here, not later, if the transaction couldn't take the lock.
+  await Promise.race([isLocked, done]);
+  return { release, done };
+}
+
+const DELETE_WAITING = '%DELETE FROM%"Organization"%';
+
 describe('organization lifecycle races', () => {
   it('two last owners leaving at once: exactly one succeeds, an owner always remains', async () => {
     const org = await registerOwner(built.app, 'race-leave');
@@ -582,6 +627,95 @@ describe('organization lifecycle races', () => {
       expect(
         await db.organization.findUnique({ where: { id: org.organizationId } }),
       ).not.toBeNull();
+    }
+  });
+
+  it('a ticket created while the deletion holds the organization waits, then answers 403', async () => {
+    const org = await registerOwner(built.app, 'race-delete-ticket');
+    await populate(org, 'race-delete-ticket');
+    const admin = await member(org, 'ADMIN', 'race-delete-ticket-ad');
+    const { id: ticketId } = await db.ticket.findFirstOrThrow({
+      where: { organizationId: org.organizationId },
+    });
+    const name = (await db.organization.findUniqueOrThrow({ where: { id: org.organizationId } }))
+      .name;
+    const email = 'race-delete-ticket-new@example.com';
+
+    const held = await holdTicket(ticketId);
+    const pending: Promise<Response>[] = [];
+    try {
+      const deletion = Promise.resolve(
+        org.client.delete('/api/v1/organization').send(deleteBody(name)),
+      );
+      pending.push(deletion);
+      await blockedOn(DELETE_WAITING);
+
+      const creation = Promise.resolve(
+        admin.client.post('/api/v1/tickets', {
+          subject: 'Created during delete',
+          customer: { email },
+          message: 'Hello',
+        }),
+      );
+      pending.push(creation);
+      // Waiting on the deletion's Organization row lock, before inserting anything.
+      await blockedOn('%"Organization"%FOR KEY SHARE%');
+
+      held.release();
+      const [deleted, created] = [await deletion, await creation];
+      for (const res of [deleted, created]) NO_500(res);
+      expect(deleted.status).toBe(204);
+      expect(created.status).toBe(403);
+      expect(code(created)).toBe('NO_ACTIVE_ORGANIZATION');
+      expect(Object.values(await tenantCounts(org.organizationId)).every((n) => n === 0)).toBe(
+        true,
+      );
+      expect(
+        await db.customer.count({ where: { organizationId: org.organizationId, email } }),
+      ).toBe(0);
+    } finally {
+      held.release();
+      await held.done.catch(() => undefined);
+      await Promise.allSettled(pending);
+    }
+  });
+
+  it('a rename while the deletion holds the organization waits, then answers 403', async () => {
+    const org = await registerOwner(built.app, 'race-delete-rename');
+    await populate(org, 'race-delete-rename');
+    const admin = await member(org, 'ADMIN', 'race-delete-rename-ad');
+    const { id: ticketId } = await db.ticket.findFirstOrThrow({
+      where: { organizationId: org.organizationId },
+    });
+    const name = (await db.organization.findUniqueOrThrow({ where: { id: org.organizationId } }))
+      .name;
+
+    const held = await holdTicket(ticketId);
+    const pending: Promise<Response>[] = [];
+    try {
+      const deletion = Promise.resolve(
+        org.client.delete('/api/v1/organization').send(deleteBody(name)),
+      );
+      pending.push(deletion);
+      await blockedOn(DELETE_WAITING);
+
+      const rename = Promise.resolve(
+        admin.client.patch('/api/v1/organization', { name: 'Renamed during delete' }),
+      );
+      pending.push(rename);
+      await blockedOn('%SELECT "id" FROM "Organization"%FOR UPDATE%');
+
+      held.release();
+      const [deleted, renamed] = [await deletion, await rename];
+      for (const res of [deleted, renamed]) NO_500(res);
+      expect(deleted.status).toBe(204);
+      expect(renamed.status).toBe(403);
+      expect(code(renamed)).toBe('NO_ACTIVE_ORGANIZATION');
+      expect(await db.organization.findUnique({ where: { id: org.organizationId } })).toBeNull();
+    } finally {
+      held.release();
+      await held.done.catch(() => undefined);
+      await Promise.allSettled(pending);
     }
   });
 });

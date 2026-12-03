@@ -303,6 +303,23 @@ function writeScope(tx: TransactionClient, organizationId: string) {
       };
     },
 
+    /**
+     * Whether the organization still exists, locking its row FOR KEY SHARE until the
+     * transaction ends: the lock every insert's foreign-key check takes anyway, taken first so
+     * a vanished organization is an answer rather than a foreign-key violation. A deletion
+     * locks the row FOR UPDATE, so it waits for this write to commit and then removes what it
+     * created; a write that arrives after the deletion waits for it and then finds no row.
+     * Concurrent writers don't block each other: FOR KEY SHARE conflicts only with FOR UPDATE.
+     *
+     * Call this after existingReferences and before the first insert (lock order: referenced
+     * rows, then the Organization row, then the rows under it).
+     */
+    async organizationExists(): Promise<boolean> {
+      const rows = await tx.$queryRaw<{ id: string }[]>`
+        SELECT "id" FROM "Organization" WHERE "id" = ${organizationId}::uuid FOR KEY SHARE`;
+      return rows.length > 0;
+    },
+
     createTicket(ticket: NewTicket): Promise<{ id: string }> {
       return tx.ticket.create({
         data: { organizationId, ...ticket, updatedAt: ticket.createdAt },

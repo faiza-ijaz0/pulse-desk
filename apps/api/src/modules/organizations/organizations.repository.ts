@@ -37,13 +37,17 @@ export function createOrganizationsRepository(db: Database) {
     /**
      * Applies the given settings in one transaction with one audit entry listing exactly
      * what changed (`{ field: { from, to } }`). Values equal to the current ones change
-     * nothing, so a no-op save writes and audits nothing.
+     * nothing, so a no-op save writes and audits nothing. Null when the organization no
+     * longer exists (deleted since the request's tenant check).
      */
     update(organizationId: string, changes: OrganizationChanges, audit: AuditEntry) {
       return db.$transaction(async (tx) => {
         // Lock the row first, so concurrent updates apply in turn and each audit entry's
-        // "from" is the value the previous update left.
-        await tx.$queryRaw`SELECT 1 FROM "Organization" WHERE "id" = ${organizationId}::uuid FOR UPDATE`;
+        // "from" is the value the previous update left. A deletion that holds the row makes
+        // this wait; once it commits, no row comes back.
+        const locked = await tx.$queryRaw<{ id: string }[]>`
+          SELECT "id" FROM "Organization" WHERE "id" = ${organizationId}::uuid FOR UPDATE`;
+        if (locked.length === 0) return null;
         const before = await tx.organization.findUniqueOrThrow({
           where: { id: organizationId },
           select: organizationSelect,

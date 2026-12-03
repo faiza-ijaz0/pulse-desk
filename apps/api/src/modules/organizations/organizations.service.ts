@@ -55,6 +55,7 @@ export function createOrganizationsService({
         ipAddress: meta.ipAddress,
         requestId: tenant.requestId,
       });
+      if (!organization) throw new NoActiveOrganizationError();
       return toDto(organization);
     },
 

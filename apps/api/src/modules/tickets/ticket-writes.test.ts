@@ -1,6 +1,7 @@
-import type { TicketPriority } from '@pulsedesk/shared';
+import { createTicketRequestSchema, type TicketPriority } from '@pulsedesk/shared';
 import { describe, expect, it } from 'vitest';
 import type { TenantContext } from '../../http/auth-context.ts';
+import { NoActiveOrganizationError } from '../../http/errors.ts';
 import { SlaPauseGateUnavailableError, SlaPauseInvariantError } from '../sla/sla-pause-gate.ts';
 import { createTicketWrites } from './ticket-writes.ts';
 import type {
@@ -588,5 +589,67 @@ describe('non-status edits and the SLA pause gate (M9)', () => {
     );
     expect(calls).not.toContain('slaPauseGate');
     expect(changes).toEqual({ assigneeUserId: ASSIGNEE, updatedAt: at(10) });
+  });
+});
+
+describe('creating a ticket: the organization check', () => {
+  const input = createTicketRequestSchema.parse({
+    subject: 'Printer on fire',
+    customer: { email: 'pat@example.com' },
+    message: 'Please help',
+  });
+
+  /** A scope that records each call; `organizationExists` answers `exists`. */
+  function recordingScope(exists: boolean) {
+    const calls: string[] = [];
+    const record =
+      <T>(name: string, value: T) =>
+      () => {
+        calls.push(name);
+        return Promise.resolve(value);
+      };
+    const scope = {
+      existingReferences: record('existingReferences', {
+        userIds: new Set(),
+        teamIds: new Set(),
+        tagIds: new Set(),
+      }),
+      organizationExists: record('organizationExists', exists),
+      upsertCustomer: record('upsertCustomer', { id: 'customer-1' }),
+      defaultSlaTarget: record('defaultSlaTarget', null),
+      nextTicketNumber: record('nextTicketNumber', 7),
+      createTicket: record('createTicket', { id: 'ticket-1' }),
+      changeTags: record('changeTags', undefined),
+      createMessage: record('createMessage', { id: 'message-1' }),
+      addEvents: record('addEvents', undefined),
+    } as unknown as TicketWriteScope;
+    const repository = {
+      write: (_organizationId: string, fn: (s: TicketWriteScope) => Promise<number>) => fn(scope),
+    } as unknown as TicketsRepository;
+    return { writes: createTicketWrites({ repository, clock: { now: () => CREATED } }), calls };
+  }
+
+  it('locks the organization after validating references and before the first insert', async () => {
+    const { writes, calls } = recordingScope(true);
+    await expect(writes.create(tenant, input)).resolves.toBe(7);
+    expect(calls).toEqual([
+      'existingReferences',
+      'organizationExists',
+      'upsertCustomer',
+      'defaultSlaTarget',
+      'nextTicketNumber',
+      'createTicket',
+      'changeTags',
+      'createMessage',
+      'addEvents',
+    ]);
+  });
+
+  it('answers NO_ACTIVE_ORGANIZATION and writes nothing once the organization is gone', async () => {
+    const { writes, calls } = recordingScope(false);
+    const error: unknown = await writes.create(tenant, input).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(NoActiveOrganizationError);
+    expect(error).toMatchObject({ status: 403, code: 'NO_ACTIVE_ORGANIZATION' });
+    expect(calls).toEqual(['existingReferences', 'organizationExists']);
   });
 });
