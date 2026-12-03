@@ -248,7 +248,12 @@ describe('audit entry mapping: what is never exposed', () => {
 
   it('lists unknown actions generically, without any stored data', () => {
     const entry = toEntry(
-      row('session.created', { tokenHash: 'abc', ipAddress: '203.0.113.7' }, targets.org),
+      // The sentinel has non-hex letters, so no random UUID in the entry can ever match it.
+      row(
+        'session.created',
+        { tokenHash: 'stored-token-hash', ipAddress: '203.0.113.7' },
+        targets.org,
+      ),
       LABELS,
     );
     expect(entry).toMatchObject({
@@ -256,7 +261,7 @@ describe('audit entry mapping: what is never exposed', () => {
       category: null,
       details: { type: 'unknown' },
     });
-    expect(JSON.stringify(entry)).not.toMatch(/tokenHash|abc|203\.0\.113\.7/);
+    expect(JSON.stringify(entry)).not.toMatch(/tokenHash|stored-token-hash|203\.0\.113\.7/);
   });
 
   it('lists a known action with malformed metadata as unknown, never raw', () => {
