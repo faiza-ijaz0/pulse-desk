@@ -83,6 +83,26 @@ jobs:
       - name: Build
         run: pnpm build
 
+  audit:
+    name: Production dependency audit
+    # Separate from `verify`: a newly published advisory fails this job, not the build and tests.
+    # Fails on high or critical advisories in production dependencies. Reviewed exceptions live
+    # in pnpm-workspace.yaml (auditConfig.ignoreGhsas), each explained in
+    # docs/security/dependencies.md; never add one without that write-up.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: pnpm/action-setup@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+
+      - name: Audit production dependencies (high and critical)
+        run: pnpm audit --prod --audit-level high
+
   e2e:
     name: End-to-end (Playwright)
     runs-on: ubuntu-24.04

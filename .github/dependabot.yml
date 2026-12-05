@@ -1,0 +1,20 @@
+# Dependency update pull requests (reviewed by a person; never auto-merged).
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      # One pull request per week for patch and minor updates; majors arrive one by one,
+      # since each needs its own changelog review (docs/security/dependencies.md).
+      minor-and-patch:
+        update-types: [minor, patch]
+    labels: [dependencies]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    labels: [dependencies]
