@@ -8,11 +8,12 @@
 
 ### Global (not owned by a tenant)
 
-| Entity           | Purpose                   | Notes                                                                                                                                               |
-| ---------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **User**         | A person who can sign in  | Email is globally unique, stored lower-cased. One user may belong to several organizations.                                                         |
-| **Session**      | Server-side login session | Stores only an HMAC of the cookie token. Holds `activeOrganizationId`, `lastSeenAt` (idle timeout), `expiresAt` (absolute timeout) and `revokedAt`. |
-| **Organization** | The tenant                | `slug` is unique. `ticketSequence` issues per-org ticket numbers (#1, #2, …).                                                                       |
+| Entity                   | Purpose                   | Notes                                                                                                                                                                                   |
+| ------------------------ | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **User**                 | A person who can sign in  | Email is globally unique, stored lower-cased. One user may belong to several organizations.                                                                                             |
+| **Session**              | Server-side login session | Stores only an HMAC of the cookie token. Holds `activeOrganizationId`, `lastSeenAt` (idle timeout), `expiresAt` (absolute timeout) and `revokedAt`.                                     |
+| **Organization**         | The tenant                | `slug` is unique. `ticketSequence` issues per-org ticket numbers (#1, #2, …).                                                                                                           |
+| **OrganizationDeletion** | Deletion tombstone        | Append-only record that an organization was deleted: its ID and slug, the deleting user's ID, request ID, counts and time. No foreign keys, so it outlives both. See "Audit integrity". |
 
 ### Tenant-scoped (every row has `organizationId`)
 
@@ -405,6 +406,34 @@ first (`apps/api/src/lib/like.ts`). There is no trigram index yet: matches scan 
 organization's rows, which is fine at current sizes; a `pg_trgm` GIN index is the next step if
 search gets slow.
 
+The ticket list's keyset orders each have an index starting with `organizationId`:
+`(organizationId, createdAt)` for newest/oldest, and `(organizationId, updatedAt, number)` for
+"Recently updated" and quick search's subject matches (migration `20261205000000_audit_integrity`).
+
+### Audit integrity
+
+Migration `20261205000000_audit_integrity` makes the audit trail append-only in the database
+itself, so neither an application bug nor stray SQL can rewrite history:
+
+| Table                  | UPDATE                                                                                                     | DELETE                                                                                            | TRUNCATE |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | -------- |
+| `AuditLog`             | Refused, except the actor foreign key's `ON DELETE SET NULL` (actor cleared, every other column unchanged) | Refused while the entry's organization exists, so the cascade from deleting an organization works | Refused  |
+| `OrganizationDeletion` | Refused                                                                                                    | Refused                                                                                           | Refused  |
+
+- **How the cascade is told apart:** the organization delete removes the `Organization` row
+  before its cascade reaches `AuditLog`, so the `BEFORE DELETE` trigger allows a delete exactly
+  when the entry's organization no longer exists in the transaction's view. A direct delete of
+  a live organization's entries is refused.
+- **The tombstone:** organization deletion writes one `OrganizationDeletion` row in the same
+  transaction as the delete (`organizations.repository.ts`), so the record exists exactly when
+  the deletion committed. It holds IDs, the slug, counts and the request ID only: no names,
+  emails or IP addresses (the IP stays in the `organization.deleted` log line).
+- **Limits:** triggers guard against the application and ordinary SQL, not against the database
+  owner or a superuser, who can drop or disable them (or set `session_replication_role`). Real
+  tamper evidence would need a separate, write-only store or hash chaining; out of scope.
+- **Tests:** `apps/api/test/integration/audit-integrity.int.test.ts` covers refused UPDATE,
+  DELETE and TRUNCATE, the allowed `SET NULL`, the cascade and the tombstone.
+
 ### Ticket timeline
 
 `TicketEvent` is append-only. Its `data` column has a fixed shape per `type`, defined once in
@@ -649,6 +678,13 @@ Added for the SLA pause gate (migration `20261130000000_sla_pause_gate`; see "SL
 | ------------------------------------- | ------------------------------------------------------- |
 | `SlaPauseGate_singleton_check`        | The gate is a single row, `id = 1`.                     |
 | `SlaPauseGate_contract_version_check` | Only contract version 1, the one this code understands. |
+
+Added for audit integrity (migration `20261205000000_audit_integrity`; see "Audit integrity"):
+
+| Object                                                                                                         | Purpose                                                                     |
+| -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| `AuditLog_append_only_update` / `_delete` / `_truncate` triggers, functions `audit_log_guard_update`/`_delete` | `AuditLog` is append-only, except the actor `SET NULL` and the org cascade. |
+| `OrganizationDeletion_append_only` / `_truncate` triggers, function `refuse_append_only_change`                | The tombstone table is append-only.                                         |
 
 Prisma does not model these objects. When generating a future migration with
 `pnpm db:migrate`, review the SQL and remove any statement that would drop them. (Prisma 7.10

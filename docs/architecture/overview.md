@@ -18,7 +18,7 @@ flowchart LR
   subgraph API["apps/api — one Node.js process"]
     MW["Middleware<br/>request ID · security headers · proxy secret ·<br/>rate limits · CSRF origin check · session/tenant"]
     MOD["modules/*<br/>routes → controller → service → repository"]
-    JOBS["In-process sweeps (lib/periodic-job.ts)<br/>SLA breaches · auto-close"]
+    JOBS["In-process jobs (lib/periodic-job.ts)<br/>SLA breaches · auto-close · session cleanup"]
   end
   SHARED[["packages/shared<br/>Zod contracts · roles · lifecycle · SLA math"]]
   DB[("PostgreSQL<br/>Prisma client + tenant guard (packages/db)")]
@@ -32,8 +32,8 @@ flowchart LR
 ```
 
 A request flows **web app → middleware → route → controller → service → repository →
-PostgreSQL**. The SLA breach sweep and the auto-close sweep are timers inside the same API
-process; they reuse the same repositories and the shared SLA and lifecycle functions.
+PostgreSQL**. The SLA breach sweep, the auto-close sweep and the session cleanup are timers
+inside the same API process; they reuse the same repositories and the shared SLA and lifecycle functions.
 
 ### Planned additions (not built)
 
@@ -79,8 +79,8 @@ pulsedesk/
 | `packages/db`     | `@pulsedesk/db`     | `schema.prisma`, migrations, Prisma client factory, seed data                               | Contain business logic; be imported by `apps/web`         |
 | `e2e`             | `@pulsedesk/e2e`    | Playwright specs, fixtures, global setup (seeded tenants)                                   | Be imported by any other workspace                        |
 
-**Why background work lives in `apps/api`:** the SLA breach sweep and the auto-close sweep
-reuse the same repositories and shared functions as the HTTP layer. Today they run as timers
+**Why background work lives in `apps/api`:** the SLA breach sweep, the auto-close sweep and the
+session cleanup reuse the same repositories and shared functions as the HTTP layer. Today they run as timers
 **inside the API process** (`lib/periodic-job.ts`), which is correct for the single API
 instance PostgreSQL-only deployments need. When queues arrive (planned), the same code moves
 behind a second entrypoint that runs as a **separate worker process**, without a premature
@@ -117,7 +117,8 @@ apps/api/src/
     ├── tickets/              # inbox, detail, writes, messages, timeline (tickets.policy.ts)
     ├── sla/                  # breach sweep: repository, service, scheduler
     ├── sla-policies/         # default policy targets (GET/PUT /sla-policy)
-    └── auto-close/           # auto-close sweep: repository, service, scheduler
+    ├── auto-close/           # auto-close sweep: repository, service, scheduler
+    └── session-cleanup/      # deletes long-ended sessions: repository, service, scheduler
 ```
 
 Each feature module has the same files:
@@ -152,7 +153,7 @@ routes → controller → service → repository → Prisma
 | **Validation**       | Every route declares Zod schemas (from `@pulsedesk/shared`) for `params`, `query` and `body`. Unknown keys are stripped. The same schemas power client-side form validation.                                                                                                                                                                                                                      |
 | **Errors**           | Services throw typed `AppError`s (`NotFoundError`, `ForbiddenError`, `ConflictError`, `ValidationError`, …) carrying a stable `ErrorCode`. One Express error handler maps them to `application/problem+json` responses with `requestId`. Unknown errors become a generic 500; stack traces are logged, never returned.                                                                            |
 | **Logging**          | `pino` + `pino-http`, JSON in production, pretty in development. Every line carries `requestId`, and `userId` / `organizationId` once authenticated. Cookies, `Authorization`, passwords and tokens are redacted.                                                                                                                                                                                 |
-| **Request IDs**      | Middleware accepts an inbound `X-Request-Id` only if it matches a safe pattern (UUID/≤64 URL-safe chars), otherwise generates a UUID. Echoed in the response header and attached to logs, errors and audit entries.                                                                                                                                                                               |
+| **Request IDs**      | The server always generates the request ID (a UUID); a client never chooses it. It is echoed in `X-Request-Id` and attached to logs, errors and audit entries. An inbound `X-Request-Id` that matches a safe pattern (≤ 64 chars of `[A-Za-z0-9._-]`) is logged separately as `clientRequestId`, for correlating with a caller's own logs; anything else is dropped.                              |
 | **Security headers** | **API:** `helmet` with a strict CSP (`default-src 'none'`); `X-Powered-By` disabled. **Web app:** static headers in `apps/web/vercel.json`: a same-origin-only CSP (inline theme script allowed by hash, inline styles for Radix), HSTS, COOP/CORP `same-origin`, framing denied. Details and exceptions: [deployment.md](../deployment.md#spa-security-headers-web).                             |
 | **Rate limiting**    | `express-rate-limit` with an **in-memory store** (correct for one API instance; a Redis store is planned before scaling out): a global per-IP limit, failed sign-ins per IP **and** per email, sign-ups per IP, and failed invitation-link attempts per IP.                                                                                                                                       |
 | **CORS**             | Not needed in the same-origin deployment. If enabled, it is an explicit allowlist from `WEB_ORIGIN` with credentials — never `*`.                                                                                                                                                                                                                                                                 |
