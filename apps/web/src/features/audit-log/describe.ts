@@ -211,7 +211,7 @@ export function detailRows(entry: AuditEntry): DetailRow[] {
       return [
         { label: 'Email', value: d.email },
         { label: 'Role', value: role(d.role) },
-        { label: 'Why', value: d.reason ? REVOKE_REASONS[d.reason] : 'Withdrawn by hand' },
+        { label: 'Why', value: d.reason ? REVOKE_REASONS[d.reason] : 'Withdrawn manually' },
       ];
     case 'invitation.accepted':
       return [

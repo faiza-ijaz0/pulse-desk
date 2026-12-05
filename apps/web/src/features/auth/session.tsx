@@ -4,11 +4,24 @@ import {
   type LoginRequest,
   type RegisterRequest,
 } from '@pulsedesk/shared';
-import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import {
+  queryOptions,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type QueryClient,
+} from '@tanstack/react-query';
 import { createContext, use, type ReactNode } from 'react';
 import { ApiError, apiRequest } from '@/lib/api-client';
 
 export const SESSION_QUERY_KEY = ['auth', 'session'] as const;
+
+/** The one definition of the session query, shared by the hook and the boot-time start. */
+const sessionQueryOptions = queryOptions({
+  queryKey: SESSION_QUERY_KEY,
+  queryFn: ({ signal }) => fetchSession(signal),
+  staleTime: 5 * 60_000,
+});
 
 /** The current session, or null when signed out (401). Network/API failures throw. */
 export async function fetchSession(signal?: AbortSignal): Promise<AuthSession | null> {
@@ -30,11 +43,27 @@ export async function fetchSession(signal?: AbortSignal): Promise<AuthSession | 
  * every component that asks for the session shares the one in-flight request.
  */
 export function useSessionQuery() {
-  return useQuery({
-    queryKey: SESSION_QUERY_KEY,
-    queryFn: ({ signal }) => fetchSession(signal),
-    staleTime: 5 * 60_000,
-  });
+  return useQuery(sessionQueryOptions);
+}
+
+/**
+ * Starts restoring the session at boot. The router renders nothing until the first page's
+ * lazy chunk has loaded, so without this the session request would only start after that
+ * download; this runs both at once. The query is shared, so it's still a single request:
+ * `useSessionQuery` joins it in flight or reads the fresh result.
+ */
+export function startSessionRestore(queryClient: QueryClient): void {
+  // A failure is kept in the query's state, where RequireAuth and the sign-in page handle it.
+  queryClient.query(sessionQueryOptions).catch(() => undefined);
+}
+
+/**
+ * True only while the first answer to "who is signed in?" is still on its way: not while
+ * retrying a transient failure (e.g. a cold start) and not while paused offline, where a page
+ * should render and explain the wait instead of holding a loader.
+ */
+export function isResolvingSession(session: ReturnType<typeof useSessionQuery>): boolean {
+  return session.isPending && session.failureCount === 0 && session.fetchStatus === 'fetching';
 }
 
 /** Queries that don't depend on who is signed in (e.g. API liveness, an invitation link). */

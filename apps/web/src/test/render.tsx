@@ -118,16 +118,22 @@ export function mockHealth(response: 'ok' | 'down' | 'html' = 'ok') {
 
 /**
  * Renders the real route tree inside the real providers, at the given URL. Queries don't
- * retry unless a `retryPolicy` is given, which uses the app's real QueryClient defaults.
+ * retry unless a `retryPolicy` is given, which uses the app's real QueryClient defaults. A
+ * `queryClient` (e.g. one the test has already started work on) is used as given.
  */
 export function renderApp(
   path = '/dashboard',
-  { retryPolicy }: { retryPolicy?: RetryPolicy } = {},
+  {
+    retryPolicy,
+    queryClient: given,
+  }: { retryPolicy?: RetryPolicy; queryClient?: QueryClient } = {},
 ) {
   const router = createMemoryRouter(routes, { initialEntries: [path] });
-  const queryClient = retryPolicy
-    ? createQueryClient(retryPolicy)
-    : new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const queryClient =
+    given ??
+    (retryPolicy
+      ? createQueryClient(retryPolicy)
+      : new QueryClient({ defaultOptions: { queries: { retry: false } } }));
   const utils = render(
     <AppProviders queryClient={queryClient}>
       <RouterProvider router={router} />

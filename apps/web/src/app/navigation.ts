@@ -5,7 +5,6 @@ import {
   Gauge,
   Inbox,
   LayoutDashboard,
-  Palette,
   ScrollText,
   Settings,
   Timer,
@@ -117,13 +116,6 @@ export const NAV_GROUPS: NavGroup[] = [
         summary:
           'Who changed what in this organization: members, invitations, teams, tags and settings.',
         permission: 'audit:read',
-      },
-      {
-        label: 'Design system',
-        to: '/design-system',
-        icon: Palette,
-        status: 'available',
-        summary: 'Tokens, components and interaction states used across PulseDesk.',
       },
     ],
   },

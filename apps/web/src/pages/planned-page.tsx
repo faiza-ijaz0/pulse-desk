@@ -27,9 +27,6 @@ export function PlannedPage({ item }: { item: NavItem }) {
             Back to dashboard
           </Link>
         </Button>
-        <Button asChild variant="ghost" size="sm">
-          <Link to="/design-system">View the design system</Link>
-        </Button>
       </EmptyState>
     </>
   );

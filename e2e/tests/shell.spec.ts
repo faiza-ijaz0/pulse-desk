@@ -8,8 +8,11 @@ test.describe('application shell', () => {
     await expect(page.getByRole('heading', { level: 1, name: 'Support overview' })).toBeVisible();
     await expect(page.getByText('Live', { exact: true })).toBeVisible();
     await expect(page.getByText('This dashboard is a design preview')).toHaveCount(0);
-    // Backed by a real GET /health through the preview server's proxy.
-    await expect(page.getByRole('status').filter({ hasText: 'API online' })).toBeVisible();
+    // The connection indicator (a real GET /health through the preview server's proxy) only
+    // appears when something is wrong.
+    await expect(page.getByRole('status').filter({ hasText: 'Can’t reach PulseDesk' })).toHaveCount(
+      0,
+    );
   });
 
   test('persists the dark theme across reloads without a light flash', async ({ page }) => {
@@ -29,11 +32,11 @@ test.describe('application shell', () => {
     await expect(page.getByRole('heading', { name: 'Support overview' })).toBeVisible();
 
     await page.keyboard.press('ControlOrMeta+k');
-    await page.getByRole('combobox', { name: 'Search commands' }).fill('design');
+    await page.getByRole('combobox', { name: 'Search commands' }).fill('sla');
     await page.keyboard.press('Enter');
 
-    await expect(page).toHaveURL(/\/design-system$/);
-    await expect(page.getByRole('heading', { level: 1, name: 'Design system' })).toBeVisible();
+    await expect(page).toHaveURL(/\/sla$/);
+    await expect(page.getByRole('heading', { level: 1, name: 'SLA policies' })).toBeVisible();
   });
 
   test('collapses the desktop sidebar and remembers it', async ({ page }) => {

@@ -1,5 +1,6 @@
 import {
   invitationTokenSchema,
+  PASSWORD_MIN_LENGTH,
   registerWithInvitationRequestSchema,
   type AuthSession,
   type InvitationPreview,
@@ -168,7 +169,7 @@ function SignUpForm({
       </Field>
       <Field
         label="Password"
-        description="At least 12 characters."
+        description={`At least ${PASSWORD_MIN_LENGTH} characters.`}
         error={errors.password}
         required
       >

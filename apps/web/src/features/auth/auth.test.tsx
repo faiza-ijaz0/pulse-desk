@@ -1,11 +1,69 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
+import { createQueryClient } from '@/app/providers';
 import { SIGNED_IN_SESSION, mockApi, problem, renderApp } from '@/test/render';
+import { startSessionRestore } from './session';
 
 function bodyOf(init: RequestInit | undefined): unknown {
   return typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
 }
+
+/** A reply that stays pending until `release()`, so intermediate states can be asserted. */
+function held() {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  return { release, reply: () => gate.then(() => Response.json(SIGNED_IN_SESSION)) };
+}
+
+function sessionCalls(fetchMock: ReturnType<typeof mockApi>) {
+  return fetchMock.mock.calls.filter(([path]) => path === '/api/v1/auth/session').length;
+}
+
+describe('initial loading', () => {
+  it('shows only a quiet loader, never the app or the sign-in page, until the session is known', async () => {
+    const wake = held();
+    mockApi({ routes: { 'GET /api/v1/auth/session': wake.reply } });
+    renderApp('/dashboard');
+
+    const message = await screen.findByText('Getting things ready…');
+    expect(message.closest('[role="status"]')).not.toBeNull();
+    expect(screen.queryByText(/restoring your session/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Sign in to PulseDesk' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Support overview' })).not.toBeInTheDocument();
+
+    wake.release();
+    expect(await screen.findByRole('heading', { name: 'Support overview' })).toBeInTheDocument();
+    expect(screen.queryByText('Getting things ready…')).not.toBeInTheDocument();
+  });
+
+  it.each(['/login', '/signup'])(
+    'does not flash the form at %s to a visitor who is already signed in',
+    async (path) => {
+      const wake = held();
+      mockApi({ routes: { 'GET /api/v1/auth/session': wake.reply } });
+      renderApp(path);
+
+      await screen.findByText('Getting things ready…');
+      expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+
+      wake.release();
+      expect(await screen.findByRole('heading', { name: 'Support overview' })).toBeInTheDocument();
+    },
+  );
+
+  it('starts restoring the session at boot and still sends a single request', async () => {
+    const fetchMock = mockApi();
+    const queryClient = createQueryClient();
+    startSessionRestore(queryClient);
+    // Before anything renders: this is what runs in parallel with the route's code chunk.
+    await waitFor(() => expect(sessionCalls(fetchMock)).toBe(1));
+
+    renderApp('/dashboard', { queryClient });
+    expect(await screen.findByRole('heading', { name: 'Support overview' })).toBeInTheDocument();
+    expect(sessionCalls(fetchMock)).toBe(1);
+  });
+});
 
 describe('session restoration', () => {
   it('sends a signed-out visitor to the sign-in page and back after signing in', async () => {
@@ -65,7 +123,7 @@ describe('session restoration', () => {
     expect(
       await screen.findByRole('heading', { name: 'Sign in to PulseDesk' }),
     ).toBeInTheDocument();
-    expect(await screen.findByText('The PulseDesk API is unreachable')).toBeInTheDocument();
+    expect(await screen.findByText('PulseDesk is unavailable')).toBeInTheDocument();
   });
 });
 
@@ -73,17 +131,6 @@ describe('temporary API unavailability (e.g. a sleeping API host)', () => {
   const FAST = { maxRetries: 3, baseDelayMs: 5, maxDelayMs: 20, random: () => 0 };
   const gateway = (status: number) => () =>
     new Response('<html>gateway</html>', { status, headers: { 'Content-Type': 'text/html' } });
-
-  /** A reply that stays pending until `release()`, so intermediate states can be asserted. */
-  function held() {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    return { release, reply: () => gate.then(() => Response.json(SIGNED_IN_SESSION)) };
-  }
-
-  function sessionCalls(fetchMock: ReturnType<typeof mockApi>) {
-    return fetchMock.mock.calls.filter(([path]) => path === '/api/v1/auth/session').length;
-  }
 
   it('shows a reconnecting state during a cold start, then restores the session', async () => {
     const wake = held();
@@ -158,7 +205,7 @@ describe('temporary API unavailability (e.g. a sleeping API host)', () => {
     renderApp('/login', { retryPolicy: FAST });
 
     expect(await screen.findByText('Connecting to PulseDesk…')).toBeInTheDocument();
-    expect(screen.queryByText('The PulseDesk API is unreachable')).not.toBeInTheDocument();
+    expect(screen.queryByText('PulseDesk is unavailable')).not.toBeInTheDocument();
   });
 
   it('never resubmits a sign-in automatically', async () => {

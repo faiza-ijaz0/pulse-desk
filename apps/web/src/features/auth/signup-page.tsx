@@ -1,6 +1,7 @@
 import { PASSWORD_MIN_LENGTH, registerRequestSchema } from '@pulsedesk/shared';
 import { useRef, useState, type SubmitEvent } from 'react';
 import { Link, Navigate } from 'react-router';
+import { StartupLoader } from '@/components/common/startup-loader';
 import { Button } from '@/components/ui/button';
 import { Field } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
@@ -8,7 +9,7 @@ import { Alert } from '@/components/ui/misc';
 import { ApiError, fieldErrorsByName } from '@/lib/api-client';
 import { AuthLayout } from './auth-layout';
 import { describeAuthError, focusFirstInvalid, issuesByField, PasswordInput } from './form-helpers';
-import { useRegister, useSessionQuery } from './session';
+import { isResolvingSession, useRegister, useSessionQuery } from './session';
 
 const EMPTY = { name: '', email: '', organizationName: '', password: '' };
 type Values = typeof EMPTY;
@@ -31,6 +32,8 @@ export function SignupPage() {
       />
     );
   }
+  // As on the sign-in page: no glimpse of the form before a signed-in visitor is sent on.
+  if (isResolvingSession(session)) return <StartupLoader />;
 
   const emailTaken = register.error instanceof ApiError && register.error.code === 'EMAIL_TAKEN';
 

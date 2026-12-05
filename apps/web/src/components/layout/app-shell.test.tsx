@@ -127,22 +127,24 @@ describe('application shell', () => {
 });
 
 describe('API status indicator', () => {
-  it('reports the API as online when /health returns the contract', async () => {
+  it('stays hidden while /health returns the contract', async () => {
     const fetchMock = mockHealth('ok');
     renderApp();
-    expect(await screen.findAllByText('API online')).not.toHaveLength(0);
-    expect(fetchMock).toHaveBeenCalledWith('/health', expect.anything());
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/health', expect.anything()));
+    await screen.findByRole('heading', { level: 1 });
+    expect(screen.queryByText('Can’t reach PulseDesk')).not.toBeInTheDocument();
+    expect(screen.queryByText('Reconnecting…')).not.toBeInTheDocument();
   });
 
-  it('reports the API as unreachable when the request fails', async () => {
+  it('reports a connection problem when the request fails', async () => {
     mockHealth('down');
     renderApp();
-    expect(await screen.findAllByText('API unreachable')).not.toHaveLength(0);
+    expect(await screen.findAllByText('Can’t reach PulseDesk')).not.toHaveLength(0);
   });
 
   it('does not mistake a non-API response (e.g. the SPA fallback page) for a healthy API', async () => {
     mockHealth('html');
     renderApp();
-    expect(await screen.findAllByText('API unreachable')).not.toHaveLength(0);
+    expect(await screen.findAllByText('Can’t reach PulseDesk')).not.toHaveLength(0);
   });
 });

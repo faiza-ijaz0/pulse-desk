@@ -11,12 +11,12 @@ const HIGHLIGHTS: { icon: LucideIcon; title: string; body: string }[] = [
   {
     icon: Building2,
     title: 'Your own organization',
-    body: 'Every workspace is isolated: data never crosses between organizations.',
+    body: 'Each organization’s tickets, customers and settings are kept completely separate.',
   },
   {
     icon: ShieldCheck,
     title: 'Secure by default',
-    body: 'Server-side sessions in HttpOnly cookies and Argon2id password hashing.',
+    body: 'Accounts are protected by secure session cookies and strong password hashing.',
   },
   {
     icon: Timer,
@@ -63,10 +63,10 @@ function ApiUnavailableNotice() {
     );
   }
   return (
-    <Alert tone="warning" title="The PulseDesk API is unreachable" className="mb-6">
+    <Alert tone="warning" title="PulseDesk is unavailable" className="mb-6">
       {import.meta.env.DEV
         ? 'Start it with pnpm dev:api, then try again.'
-        : 'This deployment has no PulseDesk API connected yet, so signing in isn’t possible here.'}
+        : 'Signing in isn’t possible right now. Please try again later.'}
     </Alert>
   );
 }

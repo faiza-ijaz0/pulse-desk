@@ -83,7 +83,7 @@ function ProfileForm({ organization }: { organization: Organization }) {
         )}
       </Field>
       <dl className="grid gap-1 text-sm sm:grid-cols-[8rem_1fr]">
-        <dt className="text-muted-foreground">Workspace ID</dt>
+        <dt className="text-muted-foreground">Organization ID</dt>
         <dd className="font-mono text-xs leading-5">{organization.slug}</dd>
         <dt className="text-muted-foreground">Created</dt>
         <dd>{formatDateTime(organization.createdAt)}</dd>
@@ -132,7 +132,7 @@ function ProfileCard({ canEdit }: { canEdit: boolean }) {
           <dl className="grid gap-1 text-sm sm:grid-cols-[8rem_1fr]">
             <dt className="text-muted-foreground">Name</dt>
             <dd>{organization.data.name}</dd>
-            <dt className="text-muted-foreground">Workspace ID</dt>
+            <dt className="text-muted-foreground">Organization ID</dt>
             <dd className="font-mono text-xs leading-5">{organization.data.slug}</dd>
             <dt className="text-muted-foreground">Created</dt>
             <dd>{formatDateTime(organization.data.createdAt)}</dd>

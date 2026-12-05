@@ -1,6 +1,7 @@
 import { ArrowLeft, Building2, CircleUser, LogOut } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { Link, Navigate, Outlet, useLocation } from 'react-router';
+import { StartupLoader } from '@/components/common/startup-loader';
 import { ErrorState } from '@/components/common/states';
 import { BrandMark } from '@/components/layout/brand';
 import { Button } from '@/components/ui/button';
@@ -152,8 +153,11 @@ export function RequireAuth({ children }: { children: ReactNode }) {
   if (session.isPending) {
     // TanStack pauses queries while the browser reports no network, and resumes on reconnect.
     const offline = session.fetchStatus === 'paused';
-    // Only reached while retrying, i.e. after a transient failure such as a cold start.
+    // Only after a transient failure such as a cold start.
     const reconnecting = session.failureCount > 0;
+    // The usual case: the first answer is on its way. Nothing protected renders until it
+    // lands, and only a wait that needs explaining gets more than the quiet loader.
+    if (!offline && !reconnecting) return <StartupLoader />;
     return (
       <FullScreen>
         <div
@@ -163,19 +167,13 @@ export function RequireAuth({ children }: { children: ReactNode }) {
           <BrandMark className="size-9" />
           <span className="flex items-center gap-2 font-medium text-foreground">
             {!offline && <Spinner />}
-            {offline
-              ? 'You’re offline'
-              : reconnecting
-                ? 'Connecting to PulseDesk…'
-                : 'Restoring your session…'}
+            {offline ? 'You’re offline' : 'Connecting to PulseDesk…'}
           </span>
-          {(offline || reconnecting) && (
-            <span>
-              {offline
-                ? 'PulseDesk will reconnect automatically when your connection is back.'
-                : 'The server may be starting up after a period of inactivity. This can take up to a minute.'}
-            </span>
-          )}
+          <span>
+            {offline
+              ? 'PulseDesk will reconnect automatically when your connection is back.'
+              : 'The server may be starting up after a period of inactivity. This can take up to a minute.'}
+          </span>
         </div>
       </FullScreen>
     );

@@ -26,8 +26,8 @@ export function RouteErrorPage() {
   return (
     <div className="mx-auto max-w-xl px-4 py-16">
       <ErrorState
-        title="This page failed to load"
-        description="An unexpected error occurred while rendering. Reloading usually fixes it; if it keeps happening, please report it."
+        title="This page couldn’t be loaded"
+        description="Something went wrong while loading this page. Reloading usually fixes it."
         onRetry={() => window.location.reload()}
       />
     </div>

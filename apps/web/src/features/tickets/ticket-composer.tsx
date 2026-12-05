@@ -21,7 +21,7 @@ const MODES: Record<
     form: 'Reply to the customer',
     field: 'Reply',
     submit: 'Send reply',
-    hint: 'Added to the conversation the customer sees. It isn’t sent by email yet — PulseDesk has no email delivery connected.',
+    hint: 'Added to the conversation the customer sees. Replies aren’t sent by email yet, so the customer won’t be notified.',
   },
   INTERNAL: {
     tab: 'Internal note',

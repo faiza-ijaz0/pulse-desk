@@ -1,13 +1,14 @@
 import { loginRequestSchema } from '@pulsedesk/shared';
 import { useRef, useState, type SubmitEvent } from 'react';
 import { Link, Navigate, useLocation } from 'react-router';
+import { StartupLoader } from '@/components/common/startup-loader';
 import { Button } from '@/components/ui/button';
 import { Field } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Alert } from '@/components/ui/misc';
 import { AuthLayout } from './auth-layout';
 import { describeAuthError, focusFirstInvalid, issuesByField, PasswordInput } from './form-helpers';
-import { useLogin, useSessionQuery } from './session';
+import { isResolvingSession, useLogin, useSessionQuery } from './session';
 
 /**
  * Where to go after signing in: the page that sent the visitor here, if it is an in-app
@@ -33,6 +34,9 @@ export function LoginPage() {
 
   // Covers both arriving already signed in and the moment a sign-in succeeds.
   if (session.data) return <Navigate to={target} replace />;
+  // A signed-in visitor shouldn't glimpse the form before being sent on. During a cold start
+  // or offline, the form shows straight away with the layout's notice instead.
+  if (isResolvingSession(session)) return <StartupLoader />;
 
   function update(name: keyof typeof values, value: string) {
     const next = { ...values, [name]: value };

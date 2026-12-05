@@ -272,6 +272,8 @@
   --ease-in-out-quart: cubic-bezier(0.76, 0, 0.24, 1);
 
   --animate-overlay-in: overlay-in 160ms var(--ease-out-quint);
+  /* Fades in only after 400ms, so loads faster than that never show a loader at all. */
+  --animate-delayed-in: overlay-in 200ms var(--ease-out-quint) 400ms both;
   --animate-overlay-out: overlay-out 120ms ease-in;
   --animate-pop-in: pop-in 180ms var(--ease-out-quint);
   --animate-pop-out: pop-out 120ms ease-in;

@@ -179,7 +179,7 @@ export function Sidebar({
       <SidebarNav collapsed={collapsed} indicatorId="nav-active-desktop" />
       <div
         className={cn(
-          'relative flex items-center gap-1 border-t border-border py-2',
+          'relative flex items-center gap-1 border-t border-border py-2 empty:hidden',
           collapsed ? 'flex-col px-2' : 'justify-between px-3',
         )}
       >
@@ -202,7 +202,10 @@ export function Sidebar({
               aria-controls="app-sidebar"
               aria-expanded={!collapsed}
               aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-              className="flex size-8 items-center justify-center rounded-md text-subtle-foreground transition-colors hover:bg-surface-hover hover:text-foreground"
+              className={cn(
+                'flex size-8 items-center justify-center rounded-md text-subtle-foreground transition-colors hover:bg-surface-hover hover:text-foreground',
+                !collapsed && 'ml-auto',
+              )}
             >
               {collapsed ? (
                 <PanelLeftOpen className="size-4" aria-hidden="true" />

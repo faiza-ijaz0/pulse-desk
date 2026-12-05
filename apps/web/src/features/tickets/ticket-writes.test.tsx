@@ -388,7 +388,7 @@ describe('replying and adding notes', () => {
     renderApp('/tickets/12');
 
     const composer = await screen.findByRole('form', { name: 'Reply to the customer' });
-    expect(within(composer).getByText(/isn’t sent by email/i)).toBeInTheDocument();
+    expect(within(composer).getByText(/aren’t sent by email/i)).toBeInTheDocument();
     await user.type(within(composer).getByRole('textbox', { name: 'Reply' }), 'Refund started.');
     await user.click(within(composer).getByRole('button', { name: 'Send reply' }));
 

@@ -37,7 +37,7 @@ export function MobileNav({
         <div className="flex-1 overflow-y-auto [&_a]:h-10">
           <SidebarNav indicatorId="nav-active-mobile" onNavigate={() => onOpenChange(false)} />
         </div>
-        <div className="border-t border-border px-3 py-2">
+        <div className="border-t border-border px-3 py-2 empty:hidden">
           <ApiStatus />
         </div>
       </SheetContent>
