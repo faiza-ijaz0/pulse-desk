@@ -62,9 +62,10 @@ export function createOrganizationsService({
     /**
      * Deletes the active organization and all of its data (hard delete through the schema's
      * cascades). Owners only; the current password and the organization's exact name confirm
-     * it. Its audit entries go with it, so the lasting record is a structured security log line
-     * (`event: 'organization.deleted'`). Members' sessions stay valid; their next tenant request
-     * reports NO_ACTIVE_ORGANIZATION, as after a removal.
+     * it. Its audit entries go with it, so the lasting records are an append-only
+     * OrganizationDeletion row and a structured security log line
+     * (`event: 'organization.deleted'`). Members' sessions stay valid; their next tenant
+     * request reports NO_ACTIVE_ORGANIZATION, as after a removal.
      */
     async delete(
       tenant: TenantContext,
@@ -79,6 +80,7 @@ export function createOrganizationsService({
         organizationId: tenant.organizationId,
         actorUserId: tenant.userId,
         confirmationName: input.confirmationName,
+        requestId: tenant.requestId,
       });
       switch (outcome.kind) {
         case 'gone':

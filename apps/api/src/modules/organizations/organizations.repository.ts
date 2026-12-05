@@ -87,7 +87,7 @@ export function createOrganizationsRepository(db: Database) {
       });
     },
 
-    delete(input: { organizationId: string; actorUserId: string; confirmationName: string }) {
+    delete(input: DeleteOrganizationInput) {
       return deleteOrganization(db, input);
     },
   };
@@ -104,13 +104,22 @@ export type DeleteOutcome =
 
 export type DeletedCounts = { members: number; tickets: number; customers: number };
 
+export type DeleteOrganizationInput = {
+  organizationId: string;
+  actorUserId: string;
+  confirmationName: string;
+  /** Recorded on the OrganizationDeletion tombstone. */
+  requestId?: string;
+};
+
 /** A big organization's cascade can take a while; the default interactive limit is 5 s. */
 const DELETE_TIMEOUT_MS = 60_000;
 
 /**
  * Deletes an organization and, through the schema's cascades, every row it owns (members,
  * invitations, teams, customers, tickets with their messages, events and tags, SLA policies,
- * tags and audit entries). Users and other organizations are untouched.
+ * tags and audit entries). Users and other organizations are untouched. An append-only
+ * OrganizationDeletion row, written in the same transaction, outlives it.
  *
  * Lock order (docs/architecture/data-model.md, "Concurrency"): first every row that some
  * writer locks *before* the organization row (memberships, teams, tags, customers, SLA
@@ -124,7 +133,7 @@ const DELETE_TIMEOUT_MS = 60_000;
  */
 export function deleteOrganization(
   db: Database,
-  input: { organizationId: string; actorUserId: string; confirmationName: string },
+  input: DeleteOrganizationInput,
 ): Promise<DeleteOutcome> {
   const { organizationId } = input;
   return withTransactionRetry(() =>
@@ -153,6 +162,18 @@ export function deleteOrganization(
           tickets: await tx.ticket.count({ where: { organizationId } }),
           customers: await tx.customer.count({ where: { organizationId } }),
         };
+        // The lasting, append-only record: the cascade below removes the audit entries.
+        await tx.organizationDeletion.create({
+          data: {
+            organizationId,
+            slug: organization.slug,
+            deletedByUserId: input.actorUserId,
+            requestId: input.requestId ?? null,
+            memberCount: counts.members,
+            ticketCount: counts.tickets,
+            customerCount: counts.customers,
+          },
+        });
         await tx.organization.delete({ where: { id: organizationId } });
         return { kind: 'deleted', slug: organization.slug, counts };
       },

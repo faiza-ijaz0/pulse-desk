@@ -344,7 +344,7 @@ describe('organizations service: delete', () => {
       META,
     );
     expect(calls).toEqual([
-      { organizationId: ORG_ID, actorUserId: owner, confirmationName: 'Acme' },
+      { organizationId: ORG_ID, actorUserId: owner, confirmationName: 'Acme', requestId: 'req-1' },
     ]);
     expect(logs.lines.filter((l) => l.event)).toEqual([
       expect.objectContaining({
@@ -532,7 +532,12 @@ describe('organization lifecycle routes', () => {
       .send('delete', '/organization', { confirmationName: ' Acme ', currentPassword: PASSWORD })
       .expect(204);
     expect(second.deletes).toEqual([
-      { organizationId: ORG_ID, actorUserId: second.self, confirmationName: 'Acme' },
+      {
+        organizationId: ORG_ID,
+        actorUserId: second.self,
+        confirmationName: 'Acme',
+        requestId: 'req-1',
+      },
     ]);
     expect(deletes).toEqual([]);
   });
