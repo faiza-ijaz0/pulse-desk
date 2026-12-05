@@ -141,8 +141,20 @@ export function createAuthService({ repository, clock, logger, config }: AuthSer
         throw new InvalidCredentialsError();
       }
 
-      if (needsRehash(user.passwordHash)) {
-        await repository.updatePasswordHash(user.id, await hashPassword(input.password));
+      let verifiedHash = user.passwordHash;
+      if (needsRehash(verifiedHash)) {
+        const upgraded = await hashPassword(input.password);
+        if (await repository.upgradePasswordHash(user.id, verifiedHash, upgraded)) {
+          verifiedHash = upgraded;
+        } else {
+          // The stored hash changed since it was read: another sign-in's upgrade (still this
+          // password) or a password change (not this password). Verify against it again.
+          const current = await repository.findUserByEmail(input.email);
+          if (!current || !(await verifyPassword(current.passwordHash, input.password))) {
+            throw new InvalidCredentialsError();
+          }
+          verifiedHash = current.passwordHash;
+        }
       }
       // Never upgrade a cookie the browser already had: end that session, issue a new token.
       if (previousToken !== undefined && isWellFormedSessionToken(previousToken)) {
@@ -154,14 +166,20 @@ export function createAuthService({ repository, clock, logger, config }: AuthSer
       const now = clock.now();
       const token = generateSessionToken();
       const expiresAt = new Date(now.getTime() + absoluteTimeoutMs);
-      await repository.createSession({
-        tokenHash: tokenHashOf(token),
-        userId: user.id,
-        activeOrganizationId,
-        expiresAt,
-        ipAddress: meta.ipAddress,
-        userAgent: meta.userAgent,
-      });
+      const created = await repository.createSessionIfPasswordUnchanged(
+        {
+          tokenHash: tokenHashOf(token),
+          userId: user.id,
+          activeOrganizationId,
+          expiresAt,
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+        },
+        verifiedHash,
+      );
+      // The password changed between verification and now (or a concurrent rehash lost the
+      // race): the password just checked is no longer this account's, so the sign-in fails.
+      if (!created) throw new InvalidCredentialsError();
       logger.info({ userId: user.id }, 'User signed in');
 
       const sessionUser = { id: user.id, name: user.name, email: user.email };

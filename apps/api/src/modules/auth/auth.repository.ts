@@ -1,5 +1,6 @@
 import { Prisma, type Database, type Role, type TicketPriority } from '@pulsedesk/db';
 import { DEFAULT_SLA_POLICY_NAME, DEFAULT_SLA_TARGETS } from '@pulsedesk/shared';
+import { withTransactionRetry } from '../../lib/transactions.ts';
 
 export type NewSession = {
   tokenHash: string;
@@ -45,8 +46,21 @@ export function createAuthRepository(db: Database) {
       return (await db.user.count({ where: { email } })) > 0;
     },
 
-    updatePasswordHash(userId: string, passwordHash: string) {
-      return db.user.update({ where: { id: userId }, data: { passwordHash } });
+    /**
+     * Upgrades a hash to the current parameters, but only while it is still the hash the
+     * password was just verified against: a password changed in the meantime is never
+     * overwritten with a rehash of the old one. Returns whether the upgrade was written.
+     */
+    async upgradePasswordHash(
+      userId: string,
+      verifiedHash: string,
+      upgradedHash: string,
+    ): Promise<boolean> {
+      const updated = await db.user.updateMany({
+        where: { id: userId, passwordHash: verifiedHash },
+        data: { passwordHash: upgradedHash },
+      });
+      return updated.count === 1;
     },
 
     /**
@@ -95,6 +109,30 @@ export function createAuthRepository(db: Database) {
         });
         return { user, organizationId: organization.id, session };
       });
+    },
+
+    /**
+     * Creates a sign-in session only if the user's password is still the one that was just
+     * verified. The User row is held FOR SHARE, so this serializes with a password change
+     * (which locks it FOR UPDATE and revokes every other session): either the change commits
+     * first and this returns false, or this session exists first and the change revokes it.
+     */
+    createSessionIfPasswordUnchanged(input: NewSession, verifiedHash: string): Promise<boolean> {
+      return withTransactionRetry(() =>
+        db.$transaction(async (tx) => {
+          const rows = await tx.$queryRaw<{ passwordHash: string }[]>`
+            SELECT "passwordHash" FROM "User" WHERE "id" = ${input.userId}::uuid FOR SHARE`;
+          if (rows[0]?.passwordHash !== verifiedHash) return false;
+          await tx.session.create({
+            data: {
+              ...input,
+              ipAddress: nullable(input.ipAddress),
+              userAgent: nullable(input.userAgent),
+            },
+          });
+          return true;
+        }),
+      );
     },
 
     createSession(input: NewSession) {

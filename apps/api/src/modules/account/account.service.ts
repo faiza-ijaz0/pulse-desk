@@ -79,11 +79,11 @@ export function createAccountService({
 
   return {
     /**
-     * Changes the password after verifying the current one, and rotates the acting session
-     * (D1): the response carries a new token and the old one stops working; the user stays
-     * signed in. Other sessions are left as they are; POST /account/sessions/revoke-others
-     * ends them (D9). Every refusal is a 400 field error or a 401 for a session that
-     * already ended; nothing is changed in either case.
+     * Changes the password after verifying the current one, signs out every other session
+     * of the account, and rotates the acting session (D1): the response carries a new token
+     * and the old one stops working; the user stays signed in here. Every refusal is a 400
+     * field error or a 401 for a session that already ended; nothing is changed in either
+     * case.
      */
     async changePassword(
       ctx: AuthContext,
@@ -139,7 +139,10 @@ export function createAccountService({
         throw incorrectCurrentPassword();
       }
 
-      securityLog('account.password_changed', ctx, meta, { sessionRotated: true });
+      securityLog('account.password_changed', ctx, meta, {
+        sessionRotated: true,
+        revokedOtherSessions: outcome.revokedOtherSessions,
+      });
       return { token, expiresAt: ctx.expiresAt, session: await auth.getSession(ctx) };
     },
 

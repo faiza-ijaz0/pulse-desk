@@ -14,7 +14,7 @@ import { WEB_ORIGIN, captureLogs } from '../helpers.ts';
 import { createLogger } from '../../src/lib/logger.ts';
 import { createAccountRepository } from '../../src/modules/account/account.repository.ts';
 import { createAccountService } from '../../src/modules/account/account.service.ts';
-import { verifyPassword } from '../../src/modules/auth/password.ts';
+import { hashPassword, verifyPassword } from '../../src/modules/auth/password.ts';
 import {
   PASSWORD,
   addMember,
@@ -599,7 +599,7 @@ async function tokenSessionId(token: string): Promise<string> {
 }
 
 describe('POST /account/password', () => {
-  it('changes the password and rotates the session: old token refused, new token works', async () => {
+  it('changes the password, signs out every other session and rotates this one', async () => {
     const owner = await registerOwner(built.app, 'pw-change');
     const oldToken = await signInToken(built.app, owner.email);
     const laptop = await anotherDevice(owner.email);
@@ -651,8 +651,27 @@ describe('POST /account/password', () => {
     expect(oldLogin.status).toBe(401);
     await signInToken(built.app, owner.email, NEW_PASSWORD);
 
-    // D1/D9: other sessions are not ended by a password change.
-    expect(await isSignedIn(laptop)).toBe(true);
+    // Every other session of the account was signed out by the change.
+    expect(await isSignedIn(laptop)).toBe(false);
+    expect(await db.session.count({ where: { userId: owner.userId, revokedAt: null } })).toBe(2); // the rotated session and the sign-in with the new password just above
+  });
+
+  it('ends idle and other-device sessions too, but never another user’s', async () => {
+    const owner = await registerOwner(built.app, 'pw-others');
+    const stranger = await registerOwner(built.app, 'pw-stranger');
+    const token = await signInToken(built.app, owner.email);
+    const phone = await signInToken(built.app, owner.email);
+    const idle = await insertSession(owner.userId, {
+      lastSeenAt: new Date(Date.now() - 30 * 24 * 3600_000),
+    });
+    const strangerToken = await signInToken(built.app, stranger.email);
+
+    await withToken(built.app, token).post('/api/v1/account/password', changeBody).expect(200);
+
+    expect((await withToken(built.app, phone).get('/api/v1/auth/session')).status).toBe(401);
+    const idleRow = await db.session.findUniqueOrThrow({ where: { id: idle.id } });
+    expect(idleRow.revokedAt).not.toBeNull();
+    await withToken(built.app, strangerToken).get('/api/v1/auth/session').expect(200);
   });
 
   it('keeps every secret out of the response and the logs', async () => {
@@ -793,19 +812,16 @@ describe('password change races and atomicity', () => {
         newPassword: 'winner passphrase B',
       }),
     ]);
-    expect([ra.status, rb.status].sort()).toEqual([200, 400]);
+    // The winner's change signs the loser's session out, so the loser finds its own
+    // session ended (401) instead of overwriting the password.
+    expect([ra.status, rb.status].sort()).toEqual([200, 401]);
     const winner = ra.status === 200 ? 'winner passphrase A' : 'winner passphrase B';
     const loser = ra.status === 200 ? 'winner passphrase B' : 'winner passphrase A';
-    const loserRes = ra.status === 200 ? rb : ra;
-    expect(problemDetailsSchema.parse(loserRes.body).errors).toEqual([
-      { path: 'body.currentPassword', message: 'Incorrect password' },
-    ]);
     const stored = await db.user.findUniqueOrThrow({ where: { id: owner.userId } });
     expect(await verifyPassword(stored.passwordHash, winner)).toBe(true);
     expect(await verifyPassword(stored.passwordHash, loser)).toBe(false);
-    // The loser's session was not rotated: its token still works.
     const loserToken = ra.status === 200 ? b : a;
-    await withToken(built.app, loserToken).get('/api/v1/auth/session').expect(200);
+    expect((await withToken(built.app, loserToken).get('/api/v1/auth/session')).status).toBe(401);
   });
 
   it('a password change racing "end other sessions" leaves a consistent result', async () => {
@@ -816,15 +832,52 @@ describe('password change races and atomicity', () => {
       withToken(built.app, phone).post('/api/v1/account/password', changeBody),
       withToken(built.app, laptop).post('/api/v1/account/sessions/revoke-others'),
     ]);
-    expect(revoked.status).toBe(200);
-    expect([200, 401]).toContain(changed.status);
+    // Both end the other device's session, so whichever commits first wins and the other
+    // finds its own session ended.
+    expect([changed.status, revoked.status].sort()).toEqual([200, 401]);
     const stored = await db.user.findUniqueOrThrow({ where: { id: owner.userId } });
-    // Whichever ran first, the laptop is the only session left signed in…
-    await withToken(built.app, laptop).get('/api/v1/auth/session').expect(200);
     expect(await db.session.count({ where: { userId: owner.userId, revokedAt: null } })).toBe(1);
-    // …and the password matches what the phone was told.
+    // The password matches what the phone was told, and only the winner is signed in.
     const expected = changed.status === 200 ? NEW_PASSWORD : PASSWORD;
     expect(await verifyPassword(stored.passwordHash, expected)).toBe(true);
+    if (revoked.status === 200) {
+      await withToken(built.app, laptop).get('/api/v1/auth/session').expect(200);
+    }
+  });
+
+  it('a sign-in with the old password that loses the race to a change gets no session', async () => {
+    const owner = await registerOwner(built.app, 'pw-race-login');
+    const newHash = await hashPassword(NEW_PASSWORD);
+    // Stands in for a password change holding the User row: it writes the new hash and
+    // keeps its lock while the sign-in (already past password verification) waits.
+    const change = holdTransaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "User" WHERE "id" = ${owner.userId}::uuid FOR UPDATE`;
+      await tx.user.update({ where: { id: owner.userId }, data: { passwordHash: newHash } });
+    });
+    await change.holding;
+    const before = await db.session.count({ where: { userId: owner.userId } });
+    const login = request(built.app)
+      .post('/api/v1/auth/login')
+      .set('Origin', WEB_ORIGIN)
+      .send({ email: owner.email, password: PASSWORD })
+      .then((res) => res);
+    await someoneWaitsForALock();
+    change.release();
+    await change.done;
+
+    const res = await login;
+    expect(res.status).toBe(401);
+    expect(problemCode(res)).toBe('INVALID_CREDENTIALS');
+    expect(res.headers['set-cookie']).toBeUndefined();
+    expect(await db.session.count({ where: { userId: owner.userId } })).toBe(before);
+  });
+
+  it('a sign-in that wins the race gets a session that the change then signs out', async () => {
+    const owner = await registerOwner(built.app, 'pw-race-login-first');
+    const early = await signInToken(built.app, owner.email);
+    const actor = await signInToken(built.app, owner.email);
+    await withToken(built.app, actor).post('/api/v1/account/password', changeBody).expect(200);
+    expect((await withToken(built.app, early).get('/api/v1/auth/session')).status).toBe(401);
   });
 
   it('rolls the password back if creating the replacement session fails', async () => {

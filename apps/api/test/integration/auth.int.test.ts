@@ -9,7 +9,9 @@ import {
 import { prismaErrorCode, type Database } from '@pulsedesk/db';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { hash } from '@node-rs/argon2';
 import { createAuthRepository } from '../../src/modules/auth/auth.repository.ts';
+import { needsRehash, verifyPassword } from '../../src/modules/auth/password.ts';
 import { hashSessionToken } from '../../src/modules/auth/session-token.ts';
 import { TEST_ENV_DEFAULTS, WEB_ORIGIN } from '../helpers.ts';
 import {
@@ -527,5 +529,61 @@ describe('auth rate limiting', () => {
       .post('/api/v1/auth/register', registration())
       .set('X-Forwarded-For', '192.0.2.20')
       .expect(201);
+  });
+
+  // The hop count decides which X-Forwarded-For entry is the client: entries are read from
+  // the right, and anything a client writes itself sits to the left of what proxies append.
+  // Too low a count yields a proxy address; too high lets the client choose its own IP.
+  it.each([
+    ['0', '127.0.0.1'], // the socket peer (supertest) — the header is ignored
+    ['1', '192.0.2.40'], // the entry the one trusted proxy appended
+    ['2', '198.51.100.7'], // one further left: forgeable unless two proxies really exist
+  ])('with TRUST_PROXY_HOPS=%s records %s as the sign-in IP', async (hops, expected) => {
+    const { app: proxied } = buildIntegrationApp(db, { TRUST_PROXY_HOPS: hops });
+    const owner = await registerOwner(app, `hops-${hops}`);
+    await browser(proxied)
+      .post('/api/v1/auth/login', { email: owner.email, password: PASSWORD })
+      .set('X-Forwarded-For', '203.0.113.66, 198.51.100.7, 192.0.2.40')
+      .expect(200);
+    // The newest session is this sign-in's (registration made the other).
+    const latest = await db.session.findFirstOrThrow({
+      where: { userId: owner.userId },
+      orderBy: { createdAt: 'desc' },
+    });
+    expect(latest.ipAddress?.replace(/^::ffff:/, '')).toBe(expected);
+  });
+});
+
+describe('password hash upgrade on sign-in', () => {
+  it('upgrades a hash made with older parameters, and the password still works', async () => {
+    const owner = await registerOwner(app, 'rehash');
+    const legacy = await hash(PASSWORD, { memoryCost: 4096, timeCost: 1, parallelism: 1 });
+    expect(needsRehash(legacy)).toBe(true);
+    await db.user.update({ where: { id: owner.userId }, data: { passwordHash: legacy } });
+
+    await browser(app)
+      .post('/api/v1/auth/login', { email: owner.email, password: PASSWORD })
+      .expect(200);
+
+    const stored = await db.user.findUniqueOrThrow({ where: { id: owner.userId } });
+    expect(needsRehash(stored.passwordHash)).toBe(false);
+    expect(await verifyPassword(stored.passwordHash, PASSWORD)).toBe(true);
+    await browser(app)
+      .post('/api/v1/auth/login', { email: owner.email, password: PASSWORD })
+      .expect(200);
+  });
+
+  it('two sign-ins upgrading the same legacy hash at once both succeed', async () => {
+    const owner = await registerOwner(app, 'rehash-race');
+    const legacy = await hash(PASSWORD, { memoryCost: 4096, timeCost: 1, parallelism: 1 });
+    await db.user.update({ where: { id: owner.userId }, data: { passwordHash: legacy } });
+    const results = await Promise.all(
+      [0, 1].map(() =>
+        browser(app).post('/api/v1/auth/login', { email: owner.email, password: PASSWORD }),
+      ),
+    );
+    expect(results.map((r) => r.status)).toEqual([200, 200]);
+    const stored = await db.user.findUniqueOrThrow({ where: { id: owner.userId } });
+    expect(await verifyPassword(stored.passwordHash, PASSWORD)).toBe(true);
   });
 });

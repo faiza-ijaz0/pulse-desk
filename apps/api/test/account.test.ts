@@ -253,9 +253,16 @@ function fakeRepository(sessions: FakeSession[], password: PasswordState) {
         return Promise.resolve('password_changed');
       }
       password.passwordHash = input.newPasswordHash;
+      let revokedOtherSessions = 0;
+      for (const s of sessions) {
+        if (s.userId === input.userId && s.id !== acting.id && s.revokedAt === null) {
+          s.revokedAt = input.window.now;
+          revokedOtherSessions++;
+        }
+      }
       acting.revokedAt = input.window.now;
       password.created.push({ ...input.replacement, userId: input.userId });
-      return Promise.resolve('changed');
+      return Promise.resolve({ outcome: 'changed', revokedOtherSessions });
     },
     updateName(userId, name) {
       calls.updateName++;
@@ -662,9 +669,14 @@ function newCookie(res: request.Response): string | undefined {
 }
 
 describe('POST /account/password', () => {
-  it('changes the hash, rotates the current session and keeps the user signed in', async () => {
+  it('changes the hash, signs out every other session, rotates the current one and keeps the user signed in', async () => {
     const other = otherSession();
-    const { send, current, password, ctx } = await setup({ sessions: [other] });
+    const idle = otherSession({ lastSeenAt: new Date(NOW.getTime() - 30 * 24 * 3600_000) });
+    const alreadyRevoked = otherSession({ revokedAt: new Date(NOW.getTime() - 60_000) });
+    const foreign = otherSession({ userId: randomUUID() });
+    const { send, current, password, ctx, logs } = await setup({
+      sessions: [other, idle, alreadyRevoked, foreign],
+    });
     const res = await send('post', '/account/password').send(validChange).expect(200);
 
     expect(authSessionSchema.parse(res.body).user).toEqual(USER);
@@ -689,8 +701,15 @@ describe('POST /account/password', () => {
     expect(header).toMatch(/HttpOnly/);
     expect(header).toMatch(/SameSite=Lax/);
     expect(header).toMatch(/Path=\//);
-    // Other sessions are left alone; revoke-others ends them (D9).
-    expect(other.revokedAt).toBeNull();
+    // Every other session of the account ends with the change, idle ones included; an
+    // already revoked one keeps its original time, and another user's session is untouched.
+    expect(other.revokedAt).toEqual(NOW);
+    expect(idle.revokedAt).toEqual(NOW);
+    expect(alreadyRevoked.revokedAt).toEqual(new Date(NOW.getTime() - 60_000));
+    expect(foreign.revokedAt).toBeNull();
+    expect(securityEvents(logs)).toEqual([
+      expect.objectContaining({ event: 'account.password_changed', revokedOtherSessions: 2 }),
+    ]);
   });
 
   it('never exposes passwords, hashes or tokens in the response or logs', async () => {
@@ -716,6 +735,7 @@ describe('POST /account/password', () => {
         event: 'account.password_changed',
         userId: USER.id,
         sessionRotated: true,
+        revokedOtherSessions: 0,
         level: 'info',
       }),
     ]);

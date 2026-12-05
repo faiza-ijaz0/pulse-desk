@@ -7,12 +7,13 @@ import type { SessionRow } from './session-view.ts';
  * Everything here is scoped by the user ID of the authenticated session: every query filters
  * on it, so a session ID that belongs to someone else is indistinguishable from an unknown one.
  *
- * Concurrency (docs/architecture/auth-and-sessions.md §12): revocations and password changes lock the **User row
- * FOR UPDATE, then session rows**. Creating a session (sign-in, rotation) takes FOR KEY SHARE
- * on the same User row (rotation explicitly; an insert through its foreign key), so it waits
- * for a revocation in progress or the revocation waits for it — never a session that slips
- * past "end all other sessions". With the user locked, the acting session is re-checked, so
- * two devices ending each other's sessions at once can't both succeed.
+ * Concurrency (docs/architecture/auth-and-sessions.md §12): revocations and password changes
+ * lock the **User row FOR UPDATE, then session rows**. Creating a session locks the same User
+ * row first: sign-in FOR SHARE (re-checking the password hash it verified), rotation FOR KEY
+ * SHARE. Either way it waits for a revocation or password change in progress, or that waits
+ * for it — never a session that slips past "end all other sessions" or a password change.
+ * With the user locked, the acting session is re-checked, so two devices ending each other's
+ * sessions at once can't both succeed.
  */
 
 /** "Active" exactly as the authenticate middleware decides it. */
@@ -160,8 +161,12 @@ export function createAccountRepository(db: Database) {
     },
 
     /**
-     * Sets a new password hash and rotates the acting session, all or nothing: either the
-     * password changed and the replacement session exists, or nothing changed at all.
+     * Sets a new password hash, revokes every other active session of the user and rotates
+     * the acting session, all or nothing: either the password changed, every other session
+     * ended and the replacement session exists, or nothing changed at all. A sign-in racing
+     * this either finishes first (its session is revoked here) or sees the new hash and
+     * fails (createSessionIfPasswordUnchanged), so no session made with the old password
+     * survives.
      * Argon2 work happens before this is called, so no lock is held while hashing.
      *
      * Under the User row lock (the Phase 2 order: User, then sessions) it re-checks that
@@ -187,6 +192,12 @@ export function createAccountRepository(db: Database) {
             where: { id: userId },
             data: { passwordHash: input.newPasswordHash },
           });
+          // Every other session still marked active, including idle or expired ones that
+          // haven't been cleaned up: nothing signed in with the old password stays valid.
+          const others = await tx.session.updateMany({
+            where: { userId, id: { not: actingSessionId }, revokedAt: null },
+            data: { revokedAt: window.now },
+          });
           const revoked = await tx.session.updateMany({
             where: { id: actingSessionId, userId, revokedAt: null },
             data: { revokedAt: window.now },
@@ -201,7 +212,7 @@ export function createAccountRepository(db: Database) {
               userAgent: input.replacement.userAgent ?? null,
             },
           });
-          return 'changed';
+          return { outcome: 'changed', revokedOtherSessions: others.count };
         }),
       );
     },
@@ -229,6 +240,7 @@ export type PasswordChange = {
  * `acting_ended`: the session was signed out or revoked first. `password_changed`: another
  * request changed the password after this one verified it.
  */
-export type PasswordChangeOutcome = 'changed' | 'acting_ended' | 'password_changed';
+export type PasswordChangeOutcome =
+  { outcome: 'changed'; revokedOtherSessions: number } | 'acting_ended' | 'password_changed';
 
 export type AccountRepository = ReturnType<typeof createAccountRepository>;
