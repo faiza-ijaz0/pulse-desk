@@ -1,44 +1,44 @@
 # Deployment
 
-> **These are future deployment instructions.** PulseDesk is not deployed yet, and deployment is
-> the last stage of the project. Nothing here has been performed on Render or Vercel; only the
-> Neon database steps marked _Done_ below were carried out.
+PulseDesk runs on **Vercel** (the web app and a same-origin reverse proxy), **Railway** (one
+Node API instance) and **Neon** (PostgreSQL). This guide describes that setup, how to release to
+it, and how to verify and roll back.
 
-> **Status (2026-10-31):** the repository is prepared for this deployment.
+> **Status (as of the Phase 1B audit, 2026-12-05):**
 >
-> - **Done:** the Neon PostgreSQL production database exists, and its first two migrations
->   (`20261015000000_init`, `20261018000000_defer_message_customer_fk`) have been applied.
-> - **Pending (last known status):** three migrations haven't been applied to Neon:
->   `20261026000000_case_insensitive_team_tag_names` and
->   `20261027000000_sla_breach_markers_and_auto_close` (pending at the last check, 2026-10-28),
->   and `20261031000000_invitation_lifecycle` (added since, so not yet on Neon either). Apply
->   them with Step 2 before the API that needs them starts. Check `migrate:status` rather than
->   relying on this note.
-> - **Not done:** the Render service and the Vercel project haven't been created, and
->   nothing has been deployed. Steps 3 and 4 and everything under "Verify after deploying"
->   are still for an operator to do.
+> - **Deployed:** the web app on Vercel, proxying `/api/*` and `/health*` to the API on Railway,
+>   which uses the Neon project `pulsedesk-portfolio` (branch `production`).
+> - **Migrations:** `migrate status` against Neon reported **7 of 7 migrations applied, none
+>   pending** (up to `20261130000000_sla_pause_gate`). Releases after that audit that add
+>   migrations (e.g. `20261205000000_audit_integrity`) must be applied with Step 2 first. Always
+>   check `migrate:status` rather than relying on this note.
+> - **Railway settings confirmed by the operator:** `TRUST_PROXY_HOPS=1` and
+>   `SLA_PAUSE_GATE_ACTION=none`.
+> - **Not verified:** that `TRUST_PROXY_HOPS=1` matches the real proxy chain. Production evidence
+>   suggests it does **not** (see "Client IPs and `TRUST_PROXY_HOPS`", an open operational item).
 
 ## Architecture
 
 ```
-Browser ──HTTPS──▶ Vercel (static SPA + reverse proxy) ──HTTPS + secret header──▶ Render (one Node API instance) ──TLS──▶ Neon PostgreSQL
-                    │                                                              │
-                    ├─ /assets/*, /index.html … served from apps/web/dist          └─ GET /health public (Render's health check)
-                    └─ /api/*, /health, /health/ready proxied to Render                everything else requires the secret header
+Browser ──HTTPS──▶ Vercel (static SPA + reverse proxy) ──HTTPS + secret header──▶ Railway (one Node API instance) ──TLS──▶ Neon PostgreSQL
+                    │                                                               │
+                    ├─ /assets/*, /index.html … served from apps/web/dist           └─ GET /health public (Railway's health check)
+                    └─ /api/*, /health, /health/ready proxied to Railway                everything else requires the secret header
 ```
 
 - **One origin for the browser.** The browser only ever talks to the Vercel domain. Vercel
-  forwards `/api/*`, `/health` and `/health/ready` to Render. That keeps the `__Host-`
+  forwards `/api/*`, `/health` and `/health/ready` to Railway. That keeps the `__Host-`
   session cookie first-party, lets `SameSite=Lax` work, and avoids credentialed CORS
   (overview D6).
 - **The API only answers the proxy.** Vercel adds `X-PulseDesk-Proxy-Secret` to every
   proxied request. The API rejects any request without the correct value with a generic
-  `403`, except `GET /health`. So the public `*.onrender.com` hostname can't be used to
-  bypass Vercel.
+  `403`, except `GET /health`. So the API's public Railway hostname can't be used to bypass
+  Vercel.
 - **Exactly one API instance.** Rate limits use an in-memory store, so they only hold with a
-  single instance until the Redis store lands (overview D12). The SLA breach sweep and the
-  auto-close sweep also run inside the API process on timers; with more instances they stay
-  correct (row locks), but every instance would repeat the scanning work.
+  single instance (no Redis; overview D12). The SLA breach sweep, the auto-close sweep and the
+  session cleanup run inside the API process on timers; with more instances they stay correct
+  (row locks, `SKIP LOCKED`), but every instance would repeat the work. See "Background jobs:
+  limits and costs".
 
 ## Configuration in the repository
 
@@ -57,7 +57,7 @@ supports mixing `routes` with `rewrites`/`headers`. User `routes` are evaluated 
 then `headers`, then the filesystem, then `rewrites`. So API paths never reach the SPA
 fallback, and static assets and the SPA keep their previous behaviour. Both values are
 expanded **at request time** from the project's environment variables (the `env` arrays),
-so neither the Render hostname nor the secret is in Git.
+so neither the Railway hostname nor the secret is in Git.
 
 How this was checked (no Vercel account was used): the file validates against
 `https://openapi.vercel.sh/vercel.json`. It was compiled with Vercel's
@@ -145,7 +145,7 @@ Hosting assumptions and limitations:
 - `vite preview` serves the same rule (`productionSecurityHeaders()` in `vite.config.ts` reads
   `vercel.json`), so `pnpm build` + preview and the E2E suite run the app under the production
   policy. On proxied `/api` and `/health` responses there, the API's own headers replace the
-  preview's, as they would come from Render. The **dev server** (`pnpm dev`) doesn't send the
+  preview's, as they would come from Railway. The **dev server** (`pnpm dev`) doesn't send the
   policy: Vite's hot reload needs an inline script and a WebSocket that it blocks.
 - Vercel may add its own `Strict-Transport-Security` to responses on its domains. After the
   first deployment, check that each response carries **exactly one** HSTS header (check 11).
@@ -221,11 +221,11 @@ development or test values. Run this once per secret, on your own machine:
 node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
 ```
 
-| Secret                | Stored in                                                           |
-| --------------------- | ------------------------------------------------------------------- |
-| `SESSION_SECRET`      | Render only                                                         |
-| `PROXY_SHARED_SECRET` | Render **and** Vercel (same value in both, nowhere else)            |
-| `DATABASE_URL`        | Render only (plus your shell, temporarily, when you run migrations) |
+| Secret                | Stored in                                                            |
+| --------------------- | -------------------------------------------------------------------- |
+| `SESSION_SECRET`      | Railway only                                                         |
+| `PROXY_SHARED_SECRET` | Railway **and** Vercel (same value in both, nowhere else)            |
+| `DATABASE_URL`        | Railway only (plus your shell, temporarily, when you run migrations) |
 
 Paste them directly into the provider dashboards. Don't put them in `.env`, `.env.example`,
 `vercel.json`, the README, commit messages, issue trackers or chat. Don't prefix any of
@@ -246,25 +246,23 @@ parallel), and release only if all pass:
 
 ## Step 1: Neon PostgreSQL
 
-> **Done.** The production database exists. These steps are kept for reference, e.g. if
-> the database ever has to be recreated. You still need its **pooled** string for Render's
-> `DATABASE_URL` (Step 3).
+> **Done.** The production database exists (project `pulsedesk-portfolio`, branch
+> `production`). These steps are kept for reference, e.g. if it ever has to be recreated.
 
-1. Create a Neon project and database (PostgreSQL 15+), in a region close to the Render
-   region you'll choose.
+1. Create a Neon project and database (PostgreSQL 15+), in a region close to the Railway
+   region of the API.
 2. Use a dedicated role for the application. Never point production at a development or
    test database.
 3. Copy two connection strings, both with `sslmode=require`:
-   - the **pooled** string, for the API's `DATABASE_URL` on Render;
+   - the **pooled** string, for the API's `DATABASE_URL` on Railway;
    - the **direct (non-pooled)** string, for running migrations. Neon recommends direct
      connections for schema migrations.
 
 ## Step 2: Apply migrations (before each release that changes the schema)
 
 > **Check before every release.** Run `migrate:status` against Neon: it lists what is pending.
-> As last known, three migrations are pending (`20261026000000_case_insensitive_team_tag_names`,
-> `20261027000000_sla_breach_markers_and_auto_close` and `20261031000000_invitation_lifecycle`).
-> Apply pending migrations with this step before the API version that needs them starts.
+> At the Phase 1B audit (2026-12-05) all 7 migrations then committed were applied. Apply pending
+> migrations with this step before the API version that needs them starts.
 
 **Before migrating, take a backup:**
 
@@ -340,6 +338,16 @@ API version starts, and keep migrations backwards-compatible with the running ve
 > re-applying the migration would stop on the duplicate open invitations. Then follow the
 > comment at the top of the migration.
 
+> **Audit integrity** adds migration `20261205000000_audit_integrity` (additive): the
+> append-only `OrganizationDeletion` table, triggers that make `AuditLog` append-only (UPDATE,
+> DELETE and TRUNCATE refused, except the actor foreign key's `SET NULL` and the cascade from
+> deleting an organization), and the index `Ticket(organizationId, updatedAt, number)`.
+> Apply it **before** the API that writes `OrganizationDeletion` starts: that API's organization
+> deletion fails (and rolls back) on a database without the table. The previous API runs fine on
+> the migrated schema. The index is built without `CONCURRENTLY`, so ticket writes wait while it
+> builds (well under a second at portfolio scale). Its header comment gives the manual rollback.
+> **Not applied to Neon** as of 2026-12-05: applying it needs the operator's approval.
+
 > **SLA policy management** adds no migration: it uses the existing `SlaPolicy` and
 > `SlaTarget` tables. It adds `GET`/`PUT /api/v1/sla-policy`, which the new `/sla` page calls,
 > so deploy the API before the web app (the order below). A web app deployed first shows
@@ -350,7 +358,7 @@ API version starts, and keep migrations backwards-compatible with the running ve
 **Release order** when a release changes the schema or the API's responses:
 
 1. Apply the migrations (this step).
-2. Deploy the API on Render (Step 3) and wait until `curl -i "$API/health"` returns `200`
+2. Deploy the API on Railway (Step 3) and wait until `curl -i "$API/health"` returns `200`
    (with the new `APP_VERSION`, if you set one). `/health` is liveness only and doesn't touch
    the database. `$API/health/ready` always answers `403`: only Vercel's proxy adds the secret.
    - **Later releases:** the Vercel deployment that is already live proxies to the new API, so
@@ -368,7 +376,7 @@ API version starts, and keep migrations backwards-compatible with the running ve
    pages from an older API. Its deployment also carries the proxy (`apps/web/vercel.json`), so
    on a first release this is the first point where `$WEB/health/ready` can be checked.
 
-If Render's Auto-Deploy is on, or Vercel builds every push, one push starts both at once:
+If Railway deploys every push to `main`, or Vercel builds every push, one push starts both at once:
 deploy such releases by hand, in this order.
 
 > **Never run any of these against production:** `pnpm db:seed`, `pnpm db:migrate` /
@@ -377,89 +385,103 @@ deploy such releases by hand, in this order.
 > and E2E signs up throwaway users, so never set `TEST_DATABASE_URL` to a production
 > string. The seed refuses `NODE_ENV=production`, but don't rely on that guard.
 
-## Step 3: Render web service (the API)
+## Step 3: Railway service (the API)
 
-Create a **Web Service** from `faiza-ijaz0/pulse-desk`, runtime **Node**, one instance.
+The API is one Railway service built from this repository, with **one replica**. Its build and
+start settings live in Railway's dashboard (there is no `railway.json` in the repository) and
+have **not been verified** against this guide. Whatever they are, they must be equivalent to the
+following:
 
-| Setting           | Value                                                                                                                           |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| Root Directory    | _(empty: the repository root)_                                                                                                  |
-| Build Command     | `NODE_ENV=development npx --yes pnpm@11.21.0 install --frozen-lockfile && npx --yes pnpm@11.21.0 --filter @pulsedesk/api build` |
-| Start Command     | `node apps/api/dist/server.js`                                                                                                  |
-| Health Check Path | `/health`                                                                                                                       |
-| Auto-Deploy       | Your choice. If on, remember migrations (step 2) must already be applied.                                                       |
-
-Why the build command looks like that:
+| Requirement    | Value                                                                                                                           |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| Root           | The repository root (the workspace and lockfile are needed)                                                                     |
+| Build          | `NODE_ENV=development npx --yes pnpm@11.21.0 install --frozen-lockfile && npx --yes pnpm@11.21.0 --filter @pulsedesk/api build` |
+| Start          | `node apps/api/dist/server.js`                                                                                                  |
+| Health check   | `/health` (never `/health/ready`)                                                                                               |
+| Replicas       | 1                                                                                                                               |
+| Deploy trigger | Your choice. If it deploys every push, migrations (Step 2) must already be applied when the push lands.                         |
 
 - `NODE_ENV=development` applies to the install step only, so pnpm installs the
-  devDependencies the build needs (`tsx`, `esbuild`) even though the service's
-  `NODE_ENV` is `production`.
-- The install runs `prisma generate` (the `packages/db` postinstall). The build bundles the
-  API and workspace packages into `apps/api/dist/server.js`. Third-party packages stay
-  external and resolve from the installed `node_modules`.
+  devDependencies the build needs (`tsx`, `esbuild`) even though the service's `NODE_ENV` is
+  `production`.
+- The install runs `prisma generate` (the `packages/db` postinstall). The build bundles the API
+  and workspace packages into `apps/api/dist/server.js`; third-party packages resolve from the
+  installed `node_modules`.
+- `/health` is liveness only and doesn't touch the database, so a Neon hiccup doesn't make
+  Railway restart a healthy process. `/health/ready` requires the proxy secret anyway.
+- **Port:** Railway injects `PORT`, but the API reads only `API_PORT`. Set `API_PORT` to the port
+  Railway routes the service's public domain to, and `API_HOST=0.0.0.0`.
 
-Use `/health` for the health check, **not** `/health/ready`. Liveness doesn't touch the
-database, so a Neon hiccup doesn't make Render restart a healthy process. `/health/ready`
-requires the proxy secret anyway.
+### Railway environment variables
 
-### Render environment variables
-
-| Variable                            | Value                                                                                                                                                                                                                                       |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `NODE_ENV`                          | `production`                                                                                                                                                                                                                                |
-| `NODE_VERSION`                      | `24` (matches `.nvmrc` and `engines`)                                                                                                                                                                                                       |
-| `DATABASE_URL`                      | Neon **pooled** connection string (secret)                                                                                                                                                                                                  |
-| `SESSION_SECRET`                    | Generated value (secret). Rotating it signs everyone out.                                                                                                                                                                                   |
-| `SESSION_COOKIE_NAME`               | `__Host-pd_sid` (required in production)                                                                                                                                                                                                    |
-| `SESSION_COOKIE_SECURE`             | `true` (required in production)                                                                                                                                                                                                             |
-| `WEB_ORIGIN`                        | The exact public origin of the Vercel site, e.g. `https://<project>.vercel.app` or your custom domain, with no path or trailing slash. Comma-separate several.                                                                              |
-| `TRUST_PROXY_HOPS`                  | `2` **provisionally** (Vercel's proxy + Render's load balancer). It is an assumption, not a verified value: measure it after deploying (see below).                                                                                         |
-| `PROXY_SHARED_SECRET`               | Generated value (secret). Identical to the Vercel value.                                                                                                                                                                                    |
-| `API_HOST`                          | `0.0.0.0`                                                                                                                                                                                                                                   |
-| `API_PORT`                          | `10000`, or whatever `PORT` Render assigns. The API reads `API_PORT`, not `PORT`.                                                                                                                                                           |
-| `LOG_LEVEL`                         | `info`                                                                                                                                                                                                                                      |
-| `APP_VERSION`                       | Optional: the release tag or commit SHA (shown by `/health`).                                                                                                                                                                               |
-| `RATE_LIMIT_GLOBAL_PER_MINUTE`      | Optional. Default **`300`**: requests per minute per client IP, for every request that passes the proxy-secret check (`GET /health` is exempt). Positive integer. Per-IP only if `TRUST_PROXY_HOPS` is right.                               |
-| `SHUTDOWN_TIMEOUT_MS`               | Optional. Default **`10000`** (10 s): on `SIGTERM`/`SIGINT` (e.g. a Render redeploy or restart), how long in-flight requests get to finish before the process exits anyway. Positive integer. Keep it below Render's shutdown grace period. |
-| `SLA_SWEEP_INTERVAL_SECONDS`        | Optional. Default **`60`**: how often the API records SLA breaches (0–3600; `0` turns the sweep off). It starts once the server is listening and stops on shutdown. Never runs with `NODE_ENV=test`.                                        |
-| `SLA_SWEEP_BATCH_SIZE`              | Optional. Default **`100`** (1–1000): tickets per batch; a run reads at most 10 batches per SLA target and leaves the rest for the next run.                                                                                                |
-| `AUTO_CLOSE_SWEEP_INTERVAL_SECONDS` | Optional. Default **`300`**: how often the API closes quiet solved tickets for organizations with auto-close on (0–3600; `0` turns it off). Same lifecycle as the SLA sweep; never runs with `NODE_ENV=test`.                               |
-| `AUTO_CLOSE_BATCH_SIZE`             | Optional. Default **`100`** (1–1000): tickets per batch; a run reads at most 10 batches.                                                                                                                                                    |
-| `SLA_PAUSE_GATE_ACTION`             | Optional. Default **`none`**. `activate` or `deactivate` runs once at startup, before the server listens (see "SLA pause gate" below). Idempotent. Leave `none` until the gate-aware release is the only one running.                       |
+| Variable                            | Value                                                                                                                                    |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `NODE_ENV`                          | `production`                                                                                                                             |
+| `DATABASE_URL`                      | Neon **pooled** connection string (secret)                                                                                               |
+| `SESSION_SECRET`                    | Generated value (secret). Rotating it signs everyone out and invalidates open invitation links.                                          |
+| `SESSION_COOKIE_NAME`               | `__Host-pd_sid` (required in production)                                                                                                 |
+| `SESSION_COOKIE_SECURE`             | `true` (required in production)                                                                                                          |
+| `WEB_ORIGIN`                        | The exact public origin of the Vercel site, with no path or trailing slash. Comma-separate several.                                      |
+| `TRUST_PROXY_HOPS`                  | Currently `1`. **Unverified**: see "Client IPs and `TRUST_PROXY_HOPS`" before relying on per-client rate limits or logged IPs.           |
+| `PROXY_SHARED_SECRET`               | Generated value (secret). Identical to the Vercel value.                                                                                 |
+| `API_HOST`                          | `0.0.0.0`                                                                                                                                |
+| `API_PORT`                          | The port Railway routes to (see above).                                                                                                  |
+| `LOG_LEVEL`                         | `info`                                                                                                                                   |
+| `APP_VERSION`                       | Optional: the release tag or commit SHA (shown by `/health`).                                                                            |
+| `RATE_LIMIT_GLOBAL_PER_MINUTE`      | Optional. Default **`300`** requests per minute per client IP (`GET /health` is exempt). Per-client only if `TRUST_PROXY_HOPS` is right. |
+| `SHUTDOWN_TIMEOUT_MS`               | Optional. Default **`10000`**: how long in-flight requests get on `SIGTERM`. Keep it below Railway's shutdown grace period.              |
+| `SLA_SWEEP_INTERVAL_SECONDS`        | Optional. Default **`60`** (0–3600; `0` = off). Never runs with `NODE_ENV=test`.                                                         |
+| `SLA_SWEEP_BATCH_SIZE`              | Optional. Default **`100`** (1–1000); at most 10 batches per SLA target per run.                                                         |
+| `AUTO_CLOSE_SWEEP_INTERVAL_SECONDS` | Optional. Default **`300`** (0–3600; `0` = off).                                                                                         |
+| `AUTO_CLOSE_BATCH_SIZE`             | Optional. Default **`100`** (1–1000); at most 10 batches per run.                                                                        |
+| `SESSION_CLEANUP_INTERVAL_SECONDS`  | Optional. Default **`3600`** (0–86400; `0` = off). Deletes sessions ended over `SESSION_RETENTION_DAYS` ago; never an active one.        |
+| `SESSION_CLEANUP_BATCH_SIZE`        | Optional. Default **`500`** (1–5000); at most 10 batches per run.                                                                        |
+| `SESSION_RETENTION_DAYS`            | Optional. Default **`30`** (1–365): how long ended sessions are kept before deletion.                                                    |
+| `SLA_PAUSE_GATE_ACTION`             | Currently `none`. `activate` or `deactivate` runs once at startup, before the server listens (see "SLA pause gate" above). Idempotent.   |
 
 `SESSION_IDLE_TIMEOUT_MINUTES`, `SESSION_ABSOLUTE_TIMEOUT_DAYS`,
-`RATE_LIMIT_AUTH_PER_15_MINUTES` and `RATE_LIMIT_ACCOUNT_PER_15_MINUTES` are also optional; their defaults are in `.env.example`. The API validates every variable at startup and
-exits with a list of problems if any rule fails. It never prints the values.
+`RATE_LIMIT_AUTH_PER_15_MINUTES` and `RATE_LIMIT_ACCOUNT_PER_15_MINUTES` are also optional; their
+defaults are in `.env.example`. The API validates every variable at startup and exits with a list
+of problems if any rule fails. It never prints the values.
 
-`TRUST_PROXY_HOPS` decides which `X-Forwarded-For` entry becomes the client IP for rate
-limiting and audit logs. Vercel sends the visitor's IP to the origin. Render's load
-balancer is one more hop.
+### Client IPs and `TRUST_PROXY_HOPS`
 
-- If the value is **too low**, every visitor looks like a Vercel egress IP and shares one
-  rate limit.
-- If it is **too high**, a client-supplied `X-Forwarded-For` could choose its own IP.
-
-Requests that skip Vercel never reach the rate limiter (they get the 403 first). The
-rate-limit check in "Verify" below tells you which case you're in.
-
-> **`TRUST_PROXY_HOPS=2` is provisional.** Render's documentation says its load balancer
-> terminates TLS, but doesn't describe what it adds to `X-Forwarded-For`. The real number of
-> proxies hasn't been observed. Until it has been measured on the deployed chain, don't rely
-> on per-client-IP rate limiting or on client IPs in logs.
+> **Open operational item (not resolved in code).** `TRUST_PROXY_HOPS=1` is set on Railway, but
+> it has not been shown to match the real chain Vercel → Railway's edge → the API. Read-only
+> production checks in the Phase 1A audit saw the API resolve the client IP to an address that
+> changed between requests from one client, consistent with the count being **too low** (a
+> proxy's address, not the visitor's). A forged `X-Forwarded-For` was **not** adopted, so the
+> setting is not exploitable; it is inaccurate. Until it is measured:
 >
-> **To measure it:**
+> - per-client-IP rate limits may in effect be shared by visitors behind the same proxy IP;
+> - IP addresses in audit entries, session lists and logs may be proxy addresses.
 >
-> 1. From a machine whose public IP you know, send one request through Vercel:
->    `curl -i "$WEB/api/v1/auth/session" -H 'X-Request-Id: hops-check-1'`.
-> 2. In Render's logs, find the `request completed` line with `"requestId":"hops-check-1"`
->    and read `req.headers["x-forwarded-for"]`. If no line has that ID (the proxy may not
->    pass it through), match on the time and `GET /api/v1/auth/session` instead.
-> 3. Set `TRUST_PROXY_HOPS` to the number of addresses to the **right** of your IP in that
->    list, plus 1 (for the load balancer's own connection). Saving the variable restarts the
->    service.
-> 4. Repeat with `-H 'X-Forwarded-For: 203.0.113.9'` added. If that address appears in the
->    chain, the count from the right must still land on your IP, not on `203.0.113.9`.
-> 5. Confirm with the rate-limit check in "Verify after deploying" (step 6).
+> Nothing in the code guesses the number, and there is no diagnostic endpoint for it, by design.
+
+`TRUST_PROXY_HOPS` is Express's `trust proxy` hop count: it decides which `X-Forwarded-For` entry,
+counted **from the right**, becomes the client IP. Each proxy appends the address it received the
+request from, so whatever a client writes into the header itself sits to the left.
+
+- **Too low:** the client IP is a proxy's address, and visitors share one rate-limit budget.
+- **Too high:** a client-supplied `X-Forwarded-For` entry can choose its own IP.
+
+Requests that skip Vercel never reach the rate limiter (they get the 403 first).
+`apps/api/test/integration/auth.int.test.ts` pins the semantics for 0, 1 and 2 hops.
+
+**To measure it (an operator task, using existing logs only):**
+
+1. From a machine whose public IP you know, send one request through Vercel with a marker:
+   `curl -i "$WEB/api/v1/auth/session" -H 'X-Request-Id: hops-check-1'`.
+2. In Railway's logs, find the `request completed` line whose `clientRequestId` is
+   `hops-check-1` (the API never adopts a client's request ID; it logs a well-formed one as
+   `clientRequestId` beside its own `requestId`). If no line has it, match on the time and
+   `GET /api/v1/auth/session`. Read `req.headers["x-forwarded-for"]`.
+3. The right value is the number of addresses to the **right** of your IP in that list, plus 1
+   for the connection from the last proxy itself. Don't copy real visitors' IPs anywhere.
+4. Repeat with `-H 'X-Forwarded-For: 203.0.113.9'` added: the count from the right must still
+   land on your IP, not on `203.0.113.9`.
+5. Change `TRUST_PROXY_HOPS` on Railway only with approval (it restarts the service), then
+   confirm with check 6 in "Verify after deploying".
 
 ## Step 4: Vercel project (the frontend and proxy)
 
@@ -476,10 +498,10 @@ Import `faiza-ijaz0/pulse-desk` (**Add New → Project**):
 
 Environment variables (**Settings → Environment Variables**), both server-side:
 
-| Variable               | Value                                                                                                        | Environments |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------ | ------------ |
-| `PULSEDESK_API_ORIGIN` | The Render service origin, e.g. `https://<service>.onrender.com`: `https://`, no path, **no trailing slash** | Production   |
-| `PROXY_SHARED_SECRET`  | The same generated value as on Render. Mark it **Sensitive**.                                                | Production   |
+| Variable               | Value                                                                           | Environments |
+| ---------------------- | ------------------------------------------------------------------------------- | ------------ |
+| `PULSEDESK_API_ORIGIN` | The Railway service's public origin: `https://`, no path, **no trailing slash** | Production   |
+| `PROXY_SHARED_SECRET`  | The same generated value as on Railway. Mark it **Sensitive**.                  | Production   |
 
 - **Set both before the first production deployment, and redeploy after changing either
   one.**
@@ -505,43 +527,57 @@ quiet time:
 
 1. Generate the new value.
 2. Update it on Vercel. That takes effect on the next deployment, so don't redeploy yet.
-3. Update it on Render. The service restarts, and requests from the current Vercel
+3. Update it on Railway. The service restarts, and requests from the current Vercel
    deployment are rejected from that moment.
 4. Immediately redeploy Vercel (**Deployments → Redeploy** the current production
    deployment).
 5. Run the `/api/v1/auth/session` checks from "Verify" below.
 
-## Free-tier limitations
+## Background jobs: limits and costs
 
-- **Render (free web service):**
-  - It spins down after 15 minutes without inbound traffic. The next request wakes it,
-    which takes about a minute.
-  - Free instance hours are capped per workspace each month. When they run out, free
-    services are suspended until the next month.
-  - Free services can be restarted at any time, have an ephemeral filesystem, and can't
-    scale beyond one instance. One instance is what this app needs for now.
-  - Render's docs don't say whether a request that arrives during spin-up is held until
-    the service is up or answered with an error/loading page. The web app handles both:
-    it retries gateway errors and non-JSON interstitials. Vercel waits up to 120 seconds
-    for an external origin before answering `502`.
-- **Neon (free plan):** idle compute is suspended, so the first query after a pause is
-  slower. Storage and compute are capped. Check the current limits on Neon's pricing
-  page.
-- **Vercel (Hobby plan):** for personal, non-commercial projects. Check Vercel's current
-  terms and limits before relying on it.
-- A **cold start** on the first visit after idling therefore shows _"Connecting to
-  PulseDesk…"_ for up to about a minute. If the API still hasn't answered after the
-  retries (≈ 45 s of waiting plus request time), the app shows _"PulseDesk isn't
-  responding"_ with **Try again**. Sign-in forms submitted during a cold start may fail
-  once with _"starting up or briefly unavailable"_. They are not resubmitted
-  automatically.
+Three jobs run on timers **inside the API process** (`apps/api/src/lib/periodic-job.ts`): no
+overlap between runs, bounded batches per run, and a graceful stop on shutdown.
+
+| Job              | Default interval | Bound per run                       | What it does                                                  |
+| ---------------- | ---------------- | ----------------------------------- | ------------------------------------------------------------- |
+| SLA breach sweep | 60 s             | 10 batches × 100 tickets per target | Records first-response and resolution breaches                |
+| Auto-close sweep | 300 s            | 10 batches × 100 tickets            | Closes quiet solved tickets for organizations that enabled it |
+| Session cleanup  | 3600 s           | 10 batches × 500 sessions           | Deletes sessions ended more than `SESSION_RETENTION_DAYS` ago |
+
+Limitations:
+
+- **No scheduler outside the process.** If the API is down, nothing runs; each job catches up on
+  its next run (a breach is recorded late, not lost).
+- **Single instance assumed.** More replicas stay correct (row locks, `SKIP LOCKED`) but repeat
+  the scanning, and the in-memory rate limits split per instance.
+- **A run can be truncated** by its batch bound; the rest waits for the next run (logged as
+  `truncated`).
+- **Costs: the jobs keep the stack awake.** The SLA sweep queries the database every minute, so
+  Neon's compute never reaches its idle auto-suspend while the API runs, and the API process is
+  never idle. On usage-billed or compute-hour-capped plans that is continuous compute usage.
+  To trade timeliness for cost, raise `SLA_SWEEP_INTERVAL_SECONDS` (breaches are then recorded up
+  to that much later; the SLA state shown on tickets is computed live and is unaffected) or set
+  it to `0`. Check both providers' current pricing pages rather than figures here.
+- If Railway's app sleeping were enabled, the timers would stop while the service sleeps, and
+  their database traffic would likely keep it from sleeping at all.
+
+**Hosting notes:**
+
+- **Neon:** idle compute is suspended when nothing queries it, so the first query after a pause
+  is slower. Storage and compute are capped on the free plan.
+- **Vercel (Hobby plan):** for personal, non-commercial projects. Vercel waits up to 120 seconds
+  for an external origin before answering `502`.
+- **Slow or restarting API:** the web app retries gateway errors and non-JSON interstitials and
+  shows _"Connecting to PulseDesk…"_ meanwhile; after ≈ 45 s of retries it shows _"PulseDesk isn't
+  responding"_ with **Try again**. Sign-in forms that fail once with _"starting up or briefly
+  unavailable"_ are not resubmitted automatically.
 
 ## Verify after deploying
 
-Replace `$WEB` with the Vercel origin and `$API` with the Render origin. Run the commands in
+Replace `$WEB` with the Vercel origin and `$API` with the Railway origin. Run the commands in
 a shell where neither secret is set. None of these steps needs the secret.
 
-**1. Direct access to Render is refused (except liveness):**
+**1. Direct access to Railway is refused (except liveness):**
 
 ```sh
 curl -i "$API/health"                       # 200, JSON {"status":"ok",...}, Cache-Control: no-store
@@ -567,7 +603,7 @@ curl -i "$WEB/api/v1/auth/session" -H 'x-pulsedesk-proxy-secret: wrong'   # stil
 >   API's routes. Vercel is forwarding the correct `PROXY_SHARED_SECRET`.
 > - **`403 FORBIDDEN`:** the API rejected the proxy secret. The Vercel value is missing,
 >   wasn't expanded (it then arrives as the literal text `${PROXY_SHARED_SECRET}`), or
->   differs from Render's. Fix the variable on Vercel and redeploy.
+>   differs from Railway's. Fix the variable on Vercel and redeploy.
 >   - If the value is identical on both sides and you still get `403`, re-add the Vercel
 >     variable without the **Sensitive** flag and redeploy. Vercel doesn't document whether
 >     request-time route expansion can read Sensitive variables.
@@ -623,8 +659,7 @@ curl -i -X POST "$WEB/api/v1/auth/login" -H 'Origin: https://evil.example' -H 'C
 curl -i -X POST "$WEB/api/v1/auth/login" -H 'Content-Type: application/json' -d '{"email":"a@b.c","password":"x"}'                                  # 403 CSRF_ORIGIN_MISMATCH (no Origin)
 ```
 
-**8. Cold start.** Leave the site idle for 20+ minutes, so Render spins down, then open
-`$WEB/dashboard` while signed in.
+**8. Restart.** Right after a redeploy, open `$WEB/dashboard` while signed in.
 
 - Expected: _"Connecting to PulseDesk…"_, then the dashboard, without a sign-in prompt.
 - In **Network**, note what `/api/v1/auth/session` returned while the service was
@@ -633,7 +668,7 @@ curl -i -X POST "$WEB/api/v1/auth/login" -H 'Content-Type: application/json' -d 
 - If the API answered with something else that isn't retried, record it and adjust
   `isTransientApiError` in `apps/web/src/lib/retry.ts`.
 
-**9. Logs.** In Render's logs, request lines show `"x-pulsedesk-proxy-secret":"[REDACTED]"`
+**9. Logs.** In Railway's logs, request lines show `"x-pulsedesk-proxy-secret":"[REDACTED]"`
 and `"cookie":"[REDACTED]"`, never the values.
 
 **10. Feature smoke checks.** In a throwaway organization created for the check:
@@ -651,8 +686,8 @@ and `"cookie":"[REDACTED]"`, never the values.
 - [ ] **Team:** invite an email as Agent, open the link in a private window, sign up from it,
       and land in the organization as an agent; revoke a second invitation and check its link
       is refused.
-- [ ] Render's logs show "SLA breach sweep scheduled" and "Auto-close sweep scheduled" at
-      startup, and no sweep errors afterwards.
+- [ ] Railway's logs show "SLA breach sweep scheduled", "Auto-close sweep scheduled" and
+      "Session cleanup scheduled" at startup, and no job errors afterwards.
 
 **11. Security headers.**
 
@@ -675,11 +710,8 @@ curl -sI "$WEB/api/v1/auth/session"   # API: default-src 'none' from helmet, not
   back to an API older than M8** (below). Rolling back between gate-aware versions (M9 or
   later) needs no such step.
 - **Order:** roll back the web app first (Vercel: promote the previous deployment), then the
-  API (Render: roll back to the previous deploy). The new web app validates the new API's
+  API (Railway: redeploy the previous deployment). The new web app validates the new API's
   responses strictly, so it can't run against an older API. Then repeat checks 2 and 4.
-- **First release:** there is no previous version, so rolling back means taking the services
-  offline (suspend the Render service, and pause or remove the Vercel deployment). The
-  migrated database stays as it is.
 - **Database:** Prisma has no down-migrations. Fix forward where possible. As a last resort,
   restore from the backup branch made before migrating (writes made since are lost), or undo
   a migration by hand following its steps (in its header comment, or below for M8 and M9), in
@@ -703,7 +735,7 @@ pause start, the extra columns have defaults, and the CHECK always holds.
 **Steps, in this order:**
 
 1. **Deactivate on the current, gate-aware API.** Set `SLA_PAUSE_GATE_ACTION=deactivate` on
-   Render and restart (or redeploy) the current API, not the old one: only gate-aware code can
+   Railway and restart (or redeploy) the current API, not the old one: only gate-aware code can
    run the action. It runs before the API listens.
 2. **Confirm from the API's log** that this start logged `SLA pause gate deactivate: deactivated`
    (pauses ended now) or `SLA pause gate deactivate: noop` with `already_dormant`.
@@ -760,21 +792,14 @@ then with the database clock. The M9 migration's own header comment gives only t
 statements and says the code then refuses "ticket status changes"; the steps above are the
 complete procedure. The applied migration files themselves are never edited.
 
-## What was verified locally
+## What was verified, and how
 
-The following was run on a development machine. It is not a deployment.
-
-- Format, lint and typecheck.
-- Unit/component tests, including proxy-secret enforcement over every registered route,
-  and retry/backoff with fake timers.
-- Integration tests against local PostgreSQL.
-- The Playwright E2E suite, with the API enforcing a proxy secret that only the
-  `vite preview` proxy sent.
-- Production builds, plus a check that the secret isn't in `apps/web/dist`.
-- Static validation of `vercel.json`, described above.
-- Manual `curl` checks against a locally running production build of the API.
-
-Separately, the Neon production database was created and its first two migrations were
-applied (`migrate status` was up to date at the time). Later migrations are applied per
-release (Step 2). The Render service and the Vercel deployment still
-have to be created from the dashboards and verified with the steps above.
+- **Locally, for every release:** format, lint, typecheck, unit/component tests (including
+  proxy-secret enforcement over every registered route), integration tests against a local,
+  disposable PostgreSQL, the Playwright E2E suite with the proxy secret enforced, production
+  builds (and a check that the secret isn't in `apps/web/dist`), and static validation of
+  `vercel.json`.
+- **Production, read-only (Phase 1A audit):** the live site and its security headers, the
+  proxy-secret behaviour (`/health` public, everything else 403 without the secret, 401 through
+  Vercel), and `migrate status` against Neon (7/7 applied, run by the operator).
+- **Not verified:** the `TRUST_PROXY_HOPS` value (above).
