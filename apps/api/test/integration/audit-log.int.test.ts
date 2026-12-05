@@ -177,8 +177,8 @@ describe('audit-log tenant isolation', () => {
 describe('audit-log filters and paging', () => {
   async function orgWithRows(label: string, createdAt: Date[]) {
     const org = await registerOwner(built.app, label);
-    // Start from a clean log, then add rows with chosen times (and ties).
-    await db.auditLog.deleteMany({ where: { organizationId: org.organizationId } });
+    // Add rows with chosen times (and ties). The log is append-only, so registration's own
+    // entries stay; the tests below read only these rows (category=tags, or October dates).
     for (const at of createdAt) {
       await db.auditLog.create({
         data: {
@@ -202,9 +202,9 @@ describe('audit-log filters and paging', () => {
       'audit-ties',
       Array.from({ length: 7 }, () => at),
     );
-    const all = await readAll(org.client, '', 2);
+    const all = await readAll(org.client, '?category=tags', 2);
     const expected = await db.auditLog.findMany({
-      where: { organizationId: org.organizationId },
+      where: { organizationId: org.organizationId, action: 'tag.created' },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       select: { id: true },
     });

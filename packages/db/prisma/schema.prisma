@@ -324,6 +324,7 @@ model Ticket {
   @@index([organizationId, teamId, status])
   @@index([organizationId, resolutionDueAt])
   @@index([organizationId, createdAt])
+  @@index([organizationId, updatedAt, number]) // the inbox's "Recently updated" keyset order
 }
 
 model Message {
@@ -412,4 +413,24 @@ model AuditLog {
   actor        User?        @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
 
   @@index([organizationId, createdAt])
+}
+
+/// The lasting record that an organization was deleted (docs/architecture/data-model.md,
+/// "Audit integrity"). Deleting an organization cascades to its audit entries, so this global
+/// table keeps who deleted which organization, when, and how much went with it. It has no
+/// foreign keys, so it outlives the organization and any account, and the migration makes it
+/// append-only (no UPDATE, DELETE or TRUNCATE). It holds no names, emails or IP addresses.
+model OrganizationDeletion {
+  id              String   @id @default(uuid()) @db.Uuid
+  organizationId  String   @db.Uuid // the deleted organization's ID (no foreign key: it is gone)
+  slug            String
+  deletedByUserId String   @db.Uuid // no foreign key: kept if the account is deleted later
+  requestId       String?
+  memberCount     Int
+  ticketCount     Int
+  customerCount   Int
+  deletedAt       DateTime @default(now())
+
+  @@index([organizationId])
+  @@index([deletedAt])
 }

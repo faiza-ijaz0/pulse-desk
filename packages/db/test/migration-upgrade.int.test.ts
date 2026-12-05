@@ -418,3 +418,114 @@ describe(`${PAUSE_GATE} applied as one implicit transaction`, () => {
     }
   });
 });
+
+// Audit integrity: append-only AuditLog, the OrganizationDeletion tombstone and the ticket
+// "Recently updated" index, applied over a database that already has audit entries and tickets.
+const AUDIT_INTEGRITY = '20261205000000_audit_integrity';
+
+describe(`upgrading existing data with ${AUDIT_INTEGRITY}`, () => {
+  const ACTOR = '77777777-7777-4777-8777-777777777771';
+  const ENTRY_BY_ACTOR = '77777777-7777-4777-8777-777777777772';
+  const ENTRY_NO_ACTOR = '77777777-7777-4777-8777-777777777773';
+
+  /** Runs `sql`, expecting it to fail, without aborting the surrounding transaction. */
+  async function refused(sql: string, params: unknown[] = []): Promise<string> {
+    await client.query('SAVEPOINT refused');
+    try {
+      await client.query(sql, params);
+    } catch (error) {
+      await client.query('ROLLBACK TO SAVEPOINT refused');
+      return (error as Error).message;
+    }
+    await client.query('RELEASE SAVEPOINT refused');
+    throw new Error(`Expected to be refused: ${sql}`);
+  }
+
+  it('keeps existing entries and tickets, then enforces append-only', async () => {
+    await inThrowawaySchema(async (schema) => {
+      await client.query(
+        `INSERT INTO "Organization" (id, name, slug, "updatedAt") VALUES ($1, 'Existing', 'existing', now())`,
+        [ORG],
+      );
+      await client.query(
+        `INSERT INTO "Customer" (id, "organizationId", email, "updatedAt") VALUES ($1, $2, 'c@example.com', now())`,
+        [CUSTOMER, ORG],
+      );
+      await client.query(
+        `INSERT INTO "Ticket" (id, "organizationId", number, subject, "customerId", "updatedAt")
+         VALUES ($1, $2, 1, 'Existing', $3, now())`,
+        [TICKET, ORG, CUSTOMER],
+      );
+      await client.query(
+        `INSERT INTO "User" (id, email, "passwordHash", name, "updatedAt")
+         VALUES ($1, 'actor@example.com', 'x', 'Actor', now())`,
+        [ACTOR],
+      );
+      await client.query(
+        `INSERT INTO "AuditLog" (id, "organizationId", "actorUserId", action, metadata, "ipAddress", "requestId")
+         VALUES ($1, $2, $3, 'tag.created', '{"name":"x"}', '203.0.113.5', 'req-old'),
+                ($4, $2, NULL, 'team.created', '{}', NULL, NULL)`,
+        [ENTRY_BY_ACTOR, ORG, ACTOR, ENTRY_NO_ACTOR],
+      );
+      type Row = Record<string, unknown>;
+      const entries = async () =>
+        (await client.query<Row>(`SELECT * FROM "AuditLog" ORDER BY id`)).rows;
+      const tickets = async () =>
+        (await client.query<Row>(`SELECT * FROM "Ticket" ORDER BY id`)).rows;
+      const entriesBefore = await entries();
+      const ticketsBefore = await tickets();
+
+      await client.query(migrationSql(AUDIT_INTEGRITY));
+
+      // Existing rows are untouched.
+      expect(await entries()).toEqual(entriesBefore);
+      expect(await tickets()).toEqual(ticketsBefore);
+
+      // The new objects exist in this schema.
+      const index = await client.query(
+        `SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND indexname = 'Ticket_organizationId_updatedAt_number_idx'`,
+        [schema],
+      );
+      expect(index.rows).toHaveLength(1);
+      const triggers = await client.query<{ tgname: string }>(
+        `SELECT t.tgname FROM pg_trigger t
+           JOIN pg_class c ON c.oid = t.tgrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = $1 AND NOT t.tgisinternal ORDER BY t.tgname`,
+        [schema],
+      );
+      expect(triggers.rows.map((r) => r.tgname)).toEqual([
+        'AuditLog_append_only_delete',
+        'AuditLog_append_only_truncate',
+        'AuditLog_append_only_update',
+        'OrganizationDeletion_append_only',
+        'OrganizationDeletion_append_only_truncate',
+      ]);
+
+      // Existing entries are now append-only.
+      expect(
+        await refused(`UPDATE "AuditLog" SET action = 'tag.deleted' WHERE id = $1`, [
+          ENTRY_BY_ACTOR,
+        ]),
+      ).toMatch(/append-only/);
+      expect(
+        await refused(`UPDATE "AuditLog" SET "actorUserId" = NULL WHERE id = $1`, [ENTRY_BY_ACTOR]),
+      ).toMatch(/append-only/);
+      expect(await refused(`DELETE FROM "AuditLog" WHERE id = $1`, [ENTRY_NO_ACTOR])).toMatch(
+        /go only with their organization/,
+      );
+      expect(await refused(`TRUNCATE "AuditLog"`)).toMatch(/append-only/);
+
+      // Deleting the user clears the actor through the foreign key, nothing else.
+      await client.query(`DELETE FROM "User" WHERE id = $1`, [ACTOR]);
+      expect(await entries()).toEqual(
+        entriesBefore.map((e) => (e.id === ENTRY_BY_ACTOR ? { ...e, actorUserId: null } : e)),
+      );
+
+      // Deleting the organization still cascades to its entries and tickets.
+      await client.query(`DELETE FROM "Organization" WHERE id = $1`, [ORG]);
+      expect(await entries()).toEqual([]);
+      expect(await tickets()).toEqual([]);
+    }, AUDIT_INTEGRITY);
+  });
+});
