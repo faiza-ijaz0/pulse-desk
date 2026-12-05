@@ -16,6 +16,12 @@ import { createAutoCloseService } from './modules/auto-close/auto-close.service.
 import { createSlaPauseGateRepository } from './modules/sla/sla-pause-gate.repository.ts';
 import { createSlaPauseGateService } from './modules/sla/sla-pause-gate.service.ts';
 import { createSlaSweepRepository } from './modules/sla/sla-sweep.repository.ts';
+import { createSessionCleanupRepository } from './modules/session-cleanup/session-cleanup.repository.ts';
+import {
+  createSessionCleanupScheduler,
+  sessionCleanupIntervalMs,
+} from './modules/session-cleanup/session-cleanup.scheduler.ts';
+import { createSessionCleanupService } from './modules/session-cleanup/session-cleanup.service.ts';
 import { createSlaSweepScheduler, slaSweepIntervalMs } from './modules/sla/sla-sweep.scheduler.ts';
 import { createSlaSweepService } from './modules/sla/sla-sweep.service.ts';
 
@@ -110,13 +116,30 @@ async function main(): Promise<void> {
   });
   await slaPauseGate.runStartupAction(env.SLA_PAUSE_GATE_ACTION);
 
+  const sessionCleanupMs = sessionCleanupIntervalMs(env);
+  const sessionCleanupService = createSessionCleanupService({
+    repository: createSessionCleanupRepository(db),
+    clock,
+    retentionDays: env.SESSION_RETENTION_DAYS,
+    idleTimeoutMinutes: env.SESSION_IDLE_TIMEOUT_MINUTES,
+    batchSize: env.SESSION_CLEANUP_BATCH_SIZE,
+  });
+  const sessionCleanup =
+    sessionCleanupMs === null
+      ? undefined
+      : createSessionCleanupScheduler({
+          intervalMs: sessionCleanupMs,
+          logger,
+          cleanup: (options) => sessionCleanupService.cleanup(options),
+        });
+
   const shutdown = createShutdown({
     server,
     logger,
     timeoutMs: env.SHUTDOWN_TIMEOUT_MS,
     // Stop scheduling and let a running sweep finish its current ticket before the pool closes.
     onClose: async () => {
-      await Promise.all([slaSweep?.stop(), autoClose?.stop()]);
+      await Promise.all([slaSweep?.stop(), autoClose?.stop(), sessionCleanup?.stop()]);
       await db.$disconnect();
     },
   });
@@ -153,6 +176,18 @@ async function main(): Promise<void> {
       );
     } else {
       logger.info({ nodeEnv: env.NODE_ENV }, 'Auto-close sweep disabled');
+    }
+    if (sessionCleanup) {
+      sessionCleanup.start();
+      logger.info(
+        {
+          intervalSeconds: env.SESSION_CLEANUP_INTERVAL_SECONDS,
+          retentionDays: env.SESSION_RETENTION_DAYS,
+        },
+        'Session cleanup scheduled',
+      );
+    } else {
+      logger.info({ nodeEnv: env.NODE_ENV }, 'Session cleanup disabled');
     }
   });
 }

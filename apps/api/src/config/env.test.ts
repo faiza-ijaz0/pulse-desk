@@ -36,7 +36,26 @@ describe('parseEnv', () => {
       SLA_SWEEP_BATCH_SIZE: 100,
       AUTO_CLOSE_SWEEP_INTERVAL_SECONDS: 300,
       AUTO_CLOSE_BATCH_SIZE: 100,
+      SESSION_CLEANUP_INTERVAL_SECONDS: 3600,
+      SESSION_CLEANUP_BATCH_SIZE: 500,
+      SESSION_RETENTION_DAYS: 30,
     });
+  });
+
+  it('bounds the session cleanup settings, with 0 turning the cleanup off', () => {
+    const off = parseEnv({ ...base, SESSION_CLEANUP_INTERVAL_SECONDS: '0' });
+    expect(off.ok && off.env.SESSION_CLEANUP_INTERVAL_SECONDS).toBe(0);
+    for (const [key, value] of [
+      ['SESSION_CLEANUP_INTERVAL_SECONDS', '-1'],
+      ['SESSION_CLEANUP_INTERVAL_SECONDS', '86401'],
+      ['SESSION_CLEANUP_BATCH_SIZE', '0'],
+      ['SESSION_CLEANUP_BATCH_SIZE', '5001'],
+      ['SESSION_RETENTION_DAYS', '0'],
+      ['SESSION_RETENTION_DAYS', '366'],
+    ] as const) {
+      const result = parseEnv({ ...base, [key]: value });
+      expect(result.ok, `${key}=${value}`).toBe(false);
+    }
   });
 
   it('bounds the auto-close interval and batch size, with 0 turning the sweep off', () => {

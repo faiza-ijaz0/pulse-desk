@@ -93,6 +93,13 @@ export const envSchema = z
     AUTO_CLOSE_SWEEP_INTERVAL_SECONDS: z.coerce.number().int().min(0).max(3600).default(300),
     AUTO_CLOSE_BATCH_SIZE: positiveInt.max(1000).default(100),
 
+    // Session cleanup (modules/session-cleanup), also in-process. Deletes sessions that have
+    // been over (revoked, expired or idle-expired) for longer than SESSION_RETENTION_DAYS;
+    // active sessions are never touched. 0 turns it off; it never runs when NODE_ENV=test.
+    SESSION_CLEANUP_INTERVAL_SECONDS: z.coerce.number().int().min(0).max(86_400).default(3600),
+    SESSION_CLEANUP_BATCH_SIZE: positiveInt.max(5000).default(500),
+    SESSION_RETENTION_DAYS: positiveInt.max(365).default(30),
+
     // The SLA pause gate (M9; docs/architecture/data-model.md, "SLA pause gate"): an action run
     // once at startup, before the server listens. `none` (default) changes nothing; `activate`
     // and `deactivate` are idempotent, so leaving one set across restarts is safe. Activate only
