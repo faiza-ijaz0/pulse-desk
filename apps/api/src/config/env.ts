@@ -37,6 +37,36 @@ const booleanString = z
   .enum(['true', 'false'], { error: 'must be "true" or "false"' })
   .transform((value) => value === 'true');
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_PROXY_DIAGNOSTIC_USERS = 5;
+
+/**
+ * Comma-separated user IDs, trimmed, lower-cased and deduplicated; at most 5. Problems give an
+ * entry's position, never its value. Unset (or empty, see parseEnv) yields an empty list.
+ */
+const userIdList = z.string().transform((value, ctx) => {
+  const ids = new Set<string>();
+  const entries = value
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const [index, entry] of entries.entries()) {
+    if (!UUID.test(entry)) {
+      ctx.addIssue({ code: 'custom', message: `entry ${index + 1} is not a UUID` });
+      return z.NEVER;
+    }
+    ids.add(entry.toLowerCase());
+  }
+  if (ids.size > MAX_PROXY_DIAGNOSTIC_USERS) {
+    ctx.addIssue({
+      code: 'custom',
+      message: `must list at most ${MAX_PROXY_DIAGNOSTIC_USERS} distinct user IDs`,
+    });
+    return z.NEVER;
+  }
+  return [...ids];
+});
+
 /** The value shipped in .env.example. Accepted only in development. */
 export const PLACEHOLDER_SESSION_SECRET = 'replace-me-with-a-random-32-plus-character-value';
 
@@ -74,6 +104,10 @@ export const envSchema = z
       .min(32, 'must be at least 32 characters')
       .regex(/^[A-Za-z0-9_-]+$/, 'must contain only letters, digits, "-" and "_" (e.g. base64url)')
       .optional(),
+
+    // TEMPORARY (with GET /api/v1/account/proxy-chain): the user IDs allowed to call the
+    // proxy-chain diagnostic. Unset or empty disables it; everyone else gets the usual 404.
+    PROXY_DIAGNOSTIC_USER_IDS: userIdList.default([]),
 
     RATE_LIMIT_GLOBAL_PER_MINUTE: positiveInt.default(300),
     RATE_LIMIT_AUTH_PER_15_MINUTES: positiveInt.default(10),

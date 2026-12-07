@@ -35,7 +35,9 @@ function expectGenericForbidden(res: request.Response) {
   const body = problemDetailsSchema.parse(res.body);
   expect(body.code).toBe('FORBIDDEN');
   expect(body.detail).toBeUndefined();
-  expect(JSON.stringify(res.body)).not.toMatch(/proxy|secret|header/i);
+  // `instance` echoes the request path (which may itself say "proxy"); nothing else may.
+  const { instance: _instance, ...rest } = body;
+  expect(JSON.stringify(rest)).not.toMatch(/proxy|secret|header/i);
 }
 
 describe('proxy secret enforcement', () => {
@@ -52,6 +54,7 @@ describe('proxy secret enforcement', () => {
         { method: 'patch', path: '/api/v1/organization' },
         { method: 'get', path: '/api/v1/members' },
         { method: 'get', path: '/api/v1/audit-log' },
+        { method: 'get', path: '/api/v1/account/proxy-chain' },
       ]),
     );
     expect(API_ROUTES.length).toBeGreaterThanOrEqual(10);
@@ -125,6 +128,20 @@ describe('proxy secret enforcement', () => {
       status: 'ready',
       checks: { database: 'ok' },
     });
+  });
+
+  it('answers a proxied, signed-out proxy-chain request exactly like an unknown route', async () => {
+    // The real API router, with the diagnostic allowlist unset (the default).
+    const proxied = (path: string) =>
+      request(app).get(path).set(PROXY_SECRET_HEADER, SECRET).set('Origin', WEB_ORIGIN);
+    const diagnostic = await proxied('/api/v1/account/proxy-chain');
+    const unknown = await proxied('/api/v1/account/no-such-route');
+    expect(unknown.status).toBe(404);
+    expect(diagnostic.status).toBe(unknown.status);
+    expect(problemDetailsSchema.parse(diagnostic.body).code).toBe(
+      problemDetailsSchema.parse(unknown.body).code,
+    );
+    expect(JSON.stringify(diagnostic.body)).not.toMatch(/forwardedEntries|trustedHops/);
   });
 
   it('keeps liveness public for the host’s health checks', async () => {

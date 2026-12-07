@@ -129,6 +129,7 @@ export function createApiRouter({ env, db, logger, clock }: ApiRouterDependencie
         writes: accountRateLimits(env.RATE_LIMIT_ACCOUNT_PER_15_MINUTES),
         passwordFailures,
       },
+      { proxyDiagnosticUserIds: env.PROXY_DIAGNOSTIC_USER_IDS },
     ),
   );
   router.use(
