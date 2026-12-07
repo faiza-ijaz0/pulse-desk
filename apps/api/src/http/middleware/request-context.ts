@@ -6,6 +6,29 @@ import type { Logger } from '../../lib/logger.ts';
 
 export const REQUEST_ID_HEADER = 'X-Request-Id';
 
+/**
+ * The only request headers written to logs. Anything else (cookies, credentials, and every
+ * header a proxy may add with client addresses or locations, such as X-Forwarded-For or
+ * X-Vercel-IP-City) is left out entirely; logger.ts redaction remains a second layer.
+ */
+export const LOGGED_REQUEST_HEADERS = [
+  'host',
+  'user-agent',
+  'content-type',
+  'content-length',
+  'origin',
+  'accept',
+  'x-request-id',
+] as const;
+
+function loggedHeaders(headers: Record<string, unknown>): Record<string, unknown> {
+  const kept: Record<string, unknown> = {};
+  for (const name of LOGGED_REQUEST_HEADERS) {
+    if (headers[name] !== undefined) kept[name] = headers[name];
+  }
+  return kept;
+}
+
 /** A client's own correlation ID is kept only when short and URL-safe, so it can't inject into logs. */
 const SAFE_CLIENT_REQUEST_ID = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -58,7 +81,7 @@ export function requestContext(logger: Logger): RequestHandler[] {
         id: req.id,
         method: req.method,
         url: req.url,
-        headers: req.headers,
+        headers: loggedHeaders(req.headers),
       }),
       res: (res: { statusCode: number }) => ({ statusCode: res.statusCode }),
     },
