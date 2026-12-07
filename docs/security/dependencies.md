@@ -11,12 +11,12 @@ overridden or accepted rather than fixed by an ordinary upgrade.
 - **Dependabot** (`.github/dependabot.yml`): weekly pull requests for npm (patch and minor
   updates grouped; each major on its own) and for GitHub Actions. Nothing is merged
   automatically.
-- **CodeQL** (`.github/workflows/codeql.yml`): `security-extended` queries over the
-  JavaScript/TypeScript sources on every push to `main`, every pull request, and weekly.
-  The repository is public (checked 2026-12-05), so code scanning needs no GitHub Advanced
-  Security licence. **Pending check:** GitHub rejects uploads from this workflow while CodeQL
-  "default setup" is enabled (Settings → Code security). Confirm it is off, or that the first
-  CodeQL run succeeds, before relying on it.
+- **CodeQL**: GitHub's code scanning **default setup** (Settings → Code security) analyzes the
+  JavaScript/TypeScript sources and the GitHub Actions workflows. Its query suite and triggers
+  are configured there, not in this repository. The repository is public (checked 2026-12-05),
+  so code scanning needs no GitHub Advanced Security licence. Don't add a CodeQL workflow while
+  default setup is on: GitHub rejects uploads from such "advanced" configurations, which is why
+  the former `.github/workflows/codeql.yml` was removed.
 
 ## Policy
 
