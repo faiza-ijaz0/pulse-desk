@@ -353,13 +353,14 @@ describe('organizations service: delete', () => {
         slug: 'acme-1a2b3c',
         actorUserId: owner,
         requestId: 'req-1',
-        ipAddress: '203.0.113.9',
         members: 3,
         tickets: 12,
         customers: 5,
       }),
     ]);
     expect(logs.text()).not.toContain(PASSWORD);
+    // Client IPs never reach log lines (the audit trail keeps them in the database).
+    expect(logs.text()).not.toContain(META.ipAddress);
   });
 
   it('checks the password before touching the database', async () => {

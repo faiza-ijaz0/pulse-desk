@@ -427,7 +427,7 @@ itself, so neither an application bug nor stray SQL can rewrite history:
 - **The tombstone:** organization deletion writes one `OrganizationDeletion` row in the same
   transaction as the delete (`organizations.repository.ts`), so the record exists exactly when
   the deletion committed. It holds IDs, the slug, counts and the request ID only: no names,
-  emails or IP addresses (the IP stays in the `organization.deleted` log line).
+  emails or IP addresses (the `organization.deleted` log line carries no IP either).
 - **Limits:** triggers guard against the application and ordinary SQL, not against the database
   owner or a superuser, who can drop or disable them (or set `session_replication_role`). Real
   tamper evidence would need a separate, write-only store or hash chaining; out of scope.

@@ -70,7 +70,6 @@ export function createAccountService({
         userId: ctx.user.id,
         sessionId: ctx.sessionId,
         requestId: meta.requestId,
-        ipAddress: meta.ipAddress ?? null,
         ...fields,
       },
       'Account security event',

@@ -70,7 +70,8 @@ export function createOrganizationsService({
     async delete(
       tenant: TenantContext,
       input: DeleteOrganizationRequest,
-      meta: RequestMeta,
+      // Unused since IPs left security logs; kept so every write takes the same arguments.
+      _meta: RequestMeta,
     ): Promise<void> {
       if (!confirmPassword || !logger) throw new Error('delete() needs confirmPassword and logger');
       // Argon2 is slow: verify before taking any lock.
@@ -99,7 +100,6 @@ export function createOrganizationsService({
               slug: outcome.slug,
               actorUserId: tenant.userId,
               requestId: tenant.requestId,
-              ipAddress: meta.ipAddress ?? null,
               ...outcome.counts,
             },
             'Organization deleted',
