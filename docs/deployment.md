@@ -424,6 +424,7 @@ following:
 | `WEB_ORIGIN`                        | The exact public origin of the Vercel site, with no path or trailing slash. Comma-separate several.                                      |
 | `TRUST_PROXY_HOPS`                  | Currently `1`. **Unverified**: see "Client IPs and `TRUST_PROXY_HOPS`" before relying on per-client rate limits or logged IPs.           |
 | `PROXY_SHARED_SECRET`               | Generated value (secret). Identical to the Vercel value.                                                                                 |
+| `PROXY_DIAGNOSTIC_USER_IDS`         | **Leave unset.** Set only during a hop-count measurement (see "Client IPs and `TRUST_PROXY_HOPS`"), then unset again.                    |
 | `API_HOST`                          | `0.0.0.0`                                                                                                                                |
 | `API_PORT`                          | The port Railway routes to (see above).                                                                                                  |
 | `LOG_LEVEL`                         | `info`                                                                                                                                   |
@@ -454,13 +455,17 @@ of problems if any rule fails. It never prints the values.
 > setting is not exploitable; it is inaccurate. Until it is measured:
 >
 > - per-client-IP rate limits may in effect be shared by visitors behind the same proxy IP;
-> - IP addresses in audit entries, session lists and logs may be proxy addresses.
+> - IP addresses in audit entries and session lists may be proxy addresses.
 >
-> Nothing in the code guesses the number, and there is no diagnostic endpoint for it, by design.
+> Nothing in the code guesses the number. A **temporary** diagnostic endpoint exists only to
+> measure it (below); remove it once the value is set.
 
 `TRUST_PROXY_HOPS` is Express's `trust proxy` hop count: it decides which `X-Forwarded-For` entry,
 counted **from the right**, becomes the client IP. Each proxy appends the address it received the
-request from, so whatever a client writes into the header itself sits to the left.
+request from, so whatever a client writes into the header itself sits to the left. With `n`
+entries numbered 1 to `n` from the left and `N` hops, `req.ip` is the direct connection when
+`N = 0`, entry `n - N + 1` when `1 <= N <= n`, and the leftmost (client-writable) entry when
+`N > n`.
 
 - **Too low:** the client IP is a proxy's address, and visitors share one rate-limit budget.
 - **Too high:** a client-supplied `X-Forwarded-For` entry can choose its own IP.
@@ -468,20 +473,57 @@ request from, so whatever a client writes into the header itself sits to the lef
 Requests that skip Vercel never reach the rate limiter (they get the 403 first).
 `apps/api/test/integration/auth.int.test.ts` pins the semantics for 0, 1 and 2 hops.
 
-**To measure it (an operator task, using existing logs only):**
+**Logs never hold client IPs.** Request log lines keep only an allowlist of headers (`host`,
+`user-agent`, `content-type`, `content-length`, `origin`, `accept`, `x-request-id`), so
+`X-Forwarded-For`, `X-Real-IP`, `X-Vercel-Forwarded-For`, `Forwarded`, location headers such as
+`X-Vercel-IP-City` and anything else a proxy adds never reach them; the forwarding headers are
+also redacted as a second layer. Security log lines carry no `ipAddress`, and the rate limiter's
+invalid-IP console warning is turned off. So the hop count can't be read from logs. Sessions and
+audit entries still store the resolved address in the database.
 
-1. From a machine whose public IP you know, send one request through Vercel with a marker:
-   `curl -i "$WEB/api/v1/auth/session" -H 'X-Request-Id: hops-check-1'`.
-2. In Railway's logs, find the `request completed` line whose `clientRequestId` is
-   `hops-check-1` (the API never adopts a client's request ID; it logs a well-formed one as
-   `clientRequestId` beside its own `requestId`). If no line has it, match on the time and
-   `GET /api/v1/auth/session`. Read `req.headers["x-forwarded-for"]`.
-3. The right value is the number of addresses to the **right** of your IP in that list, plus 1
-   for the connection from the last proxy itself. Don't copy real visitors' IPs anywhere.
-4. Repeat with `-H 'X-Forwarded-For: 203.0.113.9'` added: the count from the right must still
-   land on your IP, not on `203.0.113.9`.
-5. Change `TRUST_PROXY_HOPS` on Railway only with approval (it restarts the service), then
-   confirm with check 6 in "Verify after deploying".
+**The diagnostic: `GET /api/v1/account/proxy-chain` (TEMPORARY).** Operators only: a signed-in
+user whose ID is listed in `PROXY_DIAGNOSTIC_USER_IDS` (comma-separated UUIDs, at most 5; unset
+by default, which disables it). Everyone else, signed in or not, gets the standard 404 for an
+unknown route. Through Vercel only (proxy secret), under the global rate limit,
+`Cache-Control: no-store`, logged only as the usual request line. It answers integers, booleans
+and nulls only, never an address or header value (`apps/api/src/modules/account/proxy-chain.ts`):
+
+| Field                       | Meaning                                                                                    |
+| --------------------------- | ------------------------------------------------------------------------------------------ |
+| `forwardedEntries`          | `n`, the `X-Forwarded-For` entries the API received, counted as Express counts them        |
+| `trustedHops`               | the running `TRUST_PROXY_HOPS`                                                             |
+| `selectedPosition`          | the entry Express chose as `req.ip` (read back from Express); `0` is the direct connection |
+| `markerPosition`            | the position of the forged documentation address `203.0.113.9`, or `null`                  |
+| `vercelClientPosition`      | the rightmost entry equal to `X-Vercel-Forwarded-For` (else `X-Real-IP`), or `null`        |
+| `vercelForwardedForPresent` | whether `X-Vercel-Forwarded-For` reached the API                                           |
+| `realIpPresent`             | whether `X-Real-IP` reached the API                                                        |
+
+**To measure it (an operator task, after the release that contains the endpoint):**
+
+1. With approval, set `PROXY_DIAGNOSTIC_USER_IDS` on Railway to your own user ID (it restarts
+   the service). Your ID is `user.id` in the response to `GET /api/v1/auth/session`, visible in
+   the browser's network panel while signed in. Don't paste it into tickets, chat or docs.
+2. Sign in on the production site, open the browser's developer console on that page (same
+   origin: the session cookie never leaves the browser) and run, three times about 20 seconds
+   apart:
+   `await (await fetch('/api/v1/account/proxy-chain')).json()`
+3. Run it three times with a forged entry:
+   `await (await fetch('/api/v1/account/proxy-chain', { headers: { 'X-Forwarded-For': '203.0.113.9' } })).json()`
+4. Let `p` be `vercelClientPosition` from step 2. The value is `forwardedEntries - p + 1`, valid
+   only if all of these hold; otherwise **stop** (no hop count is correct, and the code would
+   have to read a Vercel-provided header instead):
+   - `forwardedEntries` and `vercelClientPosition` are the same in all three ordinary calls, and
+     `vercelClientPosition` is not `null`;
+   - in the forged calls, `forwardedEntries - vercelClientPosition` is the same as in step 2
+     (the marker is either `null`, or at a position left of `vercelClientPosition`);
+   - the computed value would never select `markerPosition`.
+5. Change `TRUST_PROXY_HOPS` on Railway only with approval (it restarts the service), repeat steps
+   2-3 and check that `selectedPosition` now equals `vercelClientPosition` and never
+   `markerPosition`. Then run check 6 in "Verify after deploying".
+6. Unset `PROXY_DIAGNOSTIC_USER_IDS` on Railway (with approval) as soon as the measurement is
+   done; the endpoint then answers 404 to everyone. Remove the endpoint in the next release
+   (`proxy-chain.ts`, its route in `account.routes.ts`, the variable in `env.ts` and their tests).
+   Keep the header allowlist and redaction.
 
 ## Step 4: Vercel project (the frontend and proxy)
 
