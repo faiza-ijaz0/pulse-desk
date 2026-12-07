@@ -312,6 +312,8 @@ async function setup(
     limit?: number;
     passwordFailureLimit?: number;
     auth?: boolean;
+    env?: Record<string, string>;
+    proxyDiagnosticUserIds?: string[];
   } = {},
 ) {
   const current: FakeSession = { ...row(), userId: USER.id, revokedAt: null };
@@ -347,7 +349,7 @@ async function setup(
   };
   const apiRouter = Router();
   apiRouter.use(fakeAuthenticate);
-  const { app, env } = buildTestApp({ apiRouter });
+  const { app, env } = buildTestApp({ apiRouter, ...(options.env && { env: options.env }) });
   apiRouter.use(
     accountRoutes(
       createAccountController({
@@ -359,6 +361,7 @@ async function setup(
         writes: accountRateLimits(options.limit ?? 1000),
         passwordFailures: passwordChangeRateLimits(options.passwordFailureLimit ?? 1000),
       },
+      { proxyDiagnosticUserIds: options.proxyDiagnosticUserIds ?? [] },
     ),
   );
   const send = (method: 'get' | 'post' | 'patch' | 'delete', path: string) =>
@@ -610,6 +613,62 @@ describe('POST /account/sessions/revoke-others', () => {
     current.revokedAt = NOW;
     expectProblem(await send('post', '/account/sessions/revoke-others'), 401, 'UNAUTHENTICATED');
     expect(other.revokedAt).toBeNull();
+  });
+});
+
+describe('GET /account/proxy-chain (as mounted by accountRoutes)', () => {
+  it('answers only an allowlisted operator; everyone else gets the standard 404', async () => {
+    const allowed = await setup({ proxyDiagnosticUserIds: [USER.id] });
+    const res = await allowed.send('get', '/account/proxy-chain').expect(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.body).toMatchObject({ forwardedEntries: 0, selectedPosition: 0 });
+
+    const unknownRoute = (await allowed.send('get', '/account/no-such-route')).body as {
+      code: string;
+    };
+    for (const options of [
+      { proxyDiagnosticUserIds: [randomUUID()] }, // signed in, not listed
+      { proxyDiagnosticUserIds: [] }, // disabled
+      { proxyDiagnosticUserIds: [USER.id], auth: false }, // signed out
+    ]) {
+      const { send } = await setup(options);
+      const denied = await send('get', '/account/proxy-chain');
+      expect(denied.status).toBe(404);
+      expect((denied.body as { code: string }).code).toBe(unknownRoute.code);
+      expect(JSON.stringify(denied.body)).not.toMatch(/forwardedEntries|trustedHops/);
+    }
+  });
+});
+
+describe('account security logs', () => {
+  it('never contain the client address or any forwarding header', async () => {
+    // Documentation-only addresses. With one trusted hop, req.ip is the rightmost entry,
+    // which the old security log recorded as ipAddress.
+    const forwarded = ['192.0.2.31', '198.51.100.32'];
+    const { send, logs, password } = await setup({ env: { TRUST_PROXY_HOPS: '1' } });
+    await send('post', '/account/password')
+      .set('X-Forwarded-For', forwarded.join(', '))
+      .set('x-vercel-forwarded-for', forwarded[0] ?? '')
+      .set('x-real-ip', forwarded[0] ?? '')
+      .set('Forwarded', `for=${forwarded[1]}`)
+      .send(validChange)
+      .expect(200);
+    await send('patch', '/account/profile')
+      .set('X-Forwarded-For', forwarded.join(', '))
+      .send({ name: 'Renamed' })
+      .expect(200);
+
+    // The session record still keeps the address (unchanged behaviour).
+    expect(password.created[0]).toMatchObject({ ipAddress: forwarded[1] });
+
+    const events = securityEvents(logs);
+    expect(events.map((l) => l.event)).toEqual([
+      'account.password_changed',
+      'account.profile_updated',
+    ]);
+    for (const event of events) expect(event).not.toHaveProperty('ipAddress');
+    const text = logs.text();
+    for (const address of [...forwarded, '127.0.0.1']) expect(text).not.toContain(address);
   });
 });
 
