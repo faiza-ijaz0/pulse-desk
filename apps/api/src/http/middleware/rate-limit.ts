@@ -16,6 +16,13 @@ function rateLimitedProblem(req: Request, res: Response): void {
   });
 }
 
+/**
+ * express-rate-limit's one-time validations, minus `ip`: its ERR_ERL_INVALID_IP_ADDRESS
+ * warning prints the offending `req.ip` to the console, outside the logger's redaction, and
+ * client addresses must never reach logs. Every other validation stays on (the default).
+ */
+const VALIDATE = { ip: false } as const;
+
 /** Per-client-IP request budget for the whole API. */
 export function globalRateLimit(limitPerMinute: number) {
   return rateLimit({
@@ -24,6 +31,7 @@ export function globalRateLimit(limitPerMinute: number) {
     standardHeaders: 'draft-8',
     legacyHeaders: false,
     handler: rateLimitedProblem,
+    validate: VALIDATE,
   });
 }
 
@@ -52,6 +60,7 @@ export function authRateLimits(limitPer15Minutes: number) {
     standardHeaders: 'draft-8',
     legacyHeaders: false,
     handler: rateLimitedProblem,
+    validate: VALIDATE,
   } as const;
 
   return {
@@ -106,6 +115,7 @@ function perIpAndUser(
     standardHeaders: 'draft-8',
     legacyHeaders: false,
     handler: rateLimitedProblem,
+    validate: VALIDATE,
     skipSuccessfulRequests,
   } as const;
   return [
