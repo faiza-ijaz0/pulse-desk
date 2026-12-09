@@ -434,3 +434,53 @@ model OrganizationDeletion {
   @@index([organizationId])
   @@index([deletedAt])
 }
+
+/// One row per durable background job (docs/architecture/background-jobs.md): when it runs
+/// next and who holds its lease. Used only when JOB_SCHEDULER=durable. Global (no tenant):
+/// the jobs sweep every organization. Holds no customer data: error codes, never messages.
+/// Hand-written CHECK constraints in the migration keep the lease columns consistent.
+model JobSchedule {
+  name                String    @id
+  nextRunAt           DateTime  @db.Timestamptz(3)
+  /// Fencing token: incremented by every claim; only its holder may renew or finish.
+  fence               Int       @default(0)
+  /// The claiming process's random worker ID (no host name or address).
+  leaseOwner          String?   @db.Uuid
+  leaseExpiresAt      DateTime? @db.Timestamptz(3)
+  currentRunId        String?   @unique @db.Uuid
+  lastStartedAt       DateTime? @db.Timestamptz(3)
+  lastFinishedAt      DateTime? @db.Timestamptz(3)
+  lastSucceededAt     DateTime? @db.Timestamptz(3)
+  lastFailedAt        DateTime? @db.Timestamptz(3)
+  lastStatus          String?
+  lastErrorCode       String?
+  consecutiveFailures Int       @default(0)
+  createdAt           DateTime  @default(now()) @db.Timestamptz(3)
+
+  currentRun JobRun?  @relation("JobScheduleCurrentRun", fields: [currentRunId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  runs       JobRun[] @relation("JobScheduleRuns")
+}
+
+/// One row per claimed run of a durable job: its outcome, duration and aggregate counts.
+/// Pruned after JOB_RUN_RETENTION_DAYS; a running (or current) run is never deleted.
+model JobRun {
+  id         String    @id @db.Uuid
+  jobName    String
+  fence      Int
+  workerId   String    @db.Uuid
+  attempt    Int
+  /// running | succeeded | failed | interrupted | abandoned (CHECK constraint, not an enum)
+  status     String
+  startedAt  DateTime  @db.Timestamptz(3)
+  finishedAt DateTime? @db.Timestamptz(3)
+  durationMs Int?
+  /// Aggregate counts only (numbers and booleans): never ticket, user or organization IDs.
+  summary    Json?
+  errorCode  String?
+
+  schedule  JobSchedule  @relation("JobScheduleRuns", fields: [jobName], references: [name], onDelete: Restrict, onUpdate: Restrict)
+  currentOf JobSchedule? @relation("JobScheduleCurrentRun")
+
+  @@unique([jobName, fence])
+  @@index([jobName, startedAt(sort: Desc)])
+}
