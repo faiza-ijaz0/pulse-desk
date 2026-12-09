@@ -30,20 +30,28 @@ export function createSlaSweepScheduler({
     intervalMs,
     run: sweep,
     logger,
-    summarize: (result) => ({
-      fields: {
-        checked: result.checked,
-        firstResponseBreaches: result.recorded.firstResponse,
-        resolutionBreaches: result.recorded.resolution,
-        skipped: result.skipped,
-        failed: result.failed,
-        truncated: result.truncated,
-        stopped: result.stopped,
-        durationMs: result.durationMs,
-      },
-      notable:
-        result.recorded.firstResponse + result.recorded.resolution + result.failed > 0 ||
-        result.truncated,
-    }),
+    summarize: summarizeSlaSweep,
   });
+}
+
+/** Aggregate log fields for a run (no ticket or organization IDs), and whether it's notable. */
+export function summarizeSlaSweep(result: SlaSweepResult): {
+  fields: Record<string, number | boolean>;
+  notable: boolean;
+} {
+  return {
+    fields: {
+      checked: result.checked,
+      firstResponseBreaches: result.recorded.firstResponse,
+      resolutionBreaches: result.recorded.resolution,
+      skipped: result.skipped,
+      failed: result.failed,
+      truncated: result.truncated,
+      stopped: result.stopped,
+      durationMs: result.durationMs,
+    },
+    notable:
+      result.recorded.firstResponse + result.recorded.resolution + result.failed > 0 ||
+      result.truncated,
+  };
 }

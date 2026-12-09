@@ -38,7 +38,7 @@ const booleanString = z
   .transform((value) => value === 'true');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const MAX_PROXY_DIAGNOSTIC_USERS = 5;
+const MAX_ALLOWLISTED_USERS = 5;
 
 /**
  * Comma-separated user IDs, trimmed, lower-cased and deduplicated; at most 5. Problems give an
@@ -57,10 +57,10 @@ const userIdList = z.string().transform((value, ctx) => {
     }
     ids.add(entry.toLowerCase());
   }
-  if (ids.size > MAX_PROXY_DIAGNOSTIC_USERS) {
+  if (ids.size > MAX_ALLOWLISTED_USERS) {
     ctx.addIssue({
       code: 'custom',
-      message: `must list at most ${MAX_PROXY_DIAGNOSTIC_USERS} distinct user IDs`,
+      message: `must list at most ${MAX_ALLOWLISTED_USERS} distinct user IDs`,
     });
     return z.NEVER;
   }
@@ -109,6 +109,10 @@ export const envSchema = z
     // proxy-chain diagnostic. Unset or empty disables it; everyone else gets the usual 404.
     PROXY_DIAGNOSTIC_USER_IDS: userIdList.default([]),
 
+    // The user IDs allowed to read the operator-only job status (GET /api/v1/ops/jobs).
+    // Independent of PROXY_DIAGNOSTIC_USER_IDS. Unset or empty: everyone gets the usual 404.
+    OPS_USER_IDS: userIdList.default([]),
+
     RATE_LIMIT_GLOBAL_PER_MINUTE: positiveInt.default(300),
     RATE_LIMIT_AUTH_PER_15_MINUTES: positiveInt.default(10),
     // Account self-service writes (profile, session revocation): every attempt, counted per
@@ -133,6 +137,17 @@ export const envSchema = z
     SESSION_CLEANUP_INTERVAL_SECONDS: z.coerce.number().int().min(0).max(86_400).default(3600),
     SESSION_CLEANUP_BATCH_SIZE: positiveInt.max(5000).default(500),
     SESSION_RETENTION_DAYS: positiveInt.max(365).default(30),
+
+    // Background job scheduler (docs/architecture/background-jobs.md). `timer` (default): the
+    // in-process timers above. `durable`: PostgreSQL leases (JobSchedule / JobRun tables, which
+    // the 20261209000000_durable_jobs migration creates); it falls back to timers, visibly, when
+    // those tables are missing or don't match. Intervals and "0 = off" apply in both modes.
+    JOB_SCHEDULER: z.enum(['timer', 'durable']).default('timer'),
+    // Durable mode: a run's lease. Heartbeat every lease/8; a run stops itself
+    // max(45 s, 3/8 lease) before its lease could expire.
+    JOB_LEASE_SECONDS: z.coerce.number().int().min(90).max(600).default(120),
+    // Durable mode: finished JobRun rows older than this are pruned daily (running ones never).
+    JOB_RUN_RETENTION_DAYS: positiveInt.max(365).default(14),
 
     // The SLA pause gate (M9; docs/architecture/data-model.md, "SLA pause gate"): an action run
     // once at startup, before the server listens. `none` (default) changes nothing; `activate`

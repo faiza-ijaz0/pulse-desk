@@ -34,15 +34,23 @@ export function createSessionCleanupScheduler({
     intervalMs,
     run: cleanup,
     logger,
-    summarize: (result) => ({
-      fields: {
-        deleted: result.deleted,
-        batches: result.batches,
-        truncated: result.truncated,
-        stopped: result.stopped,
-        durationMs: result.durationMs,
-      },
-      notable: result.deleted > 0 || result.truncated,
-    }),
+    summarize: summarizeSessionCleanup,
   });
+}
+
+/** Aggregate log fields for a run (counts only: no session IDs or users), and whether it's notable. */
+export function summarizeSessionCleanup(result: SessionCleanupResult): {
+  fields: Record<string, number | boolean>;
+  notable: boolean;
+} {
+  return {
+    fields: {
+      deleted: result.deleted,
+      batches: result.batches,
+      truncated: result.truncated,
+      stopped: result.stopped,
+      durationMs: result.durationMs,
+    },
+    notable: result.deleted > 0 || result.truncated,
+  };
 }

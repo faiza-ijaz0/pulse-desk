@@ -34,18 +34,26 @@ export function createAutoCloseScheduler({
     intervalMs,
     run: sweep,
     logger,
-    summarize: (result) => ({
-      fields: {
-        checked: result.checked,
-        closed: result.closed,
-        skipped: result.skipped,
-        unchanged: result.unchanged,
-        failed: result.failed,
-        truncated: result.truncated,
-        stopped: result.stopped,
-        durationMs: result.durationMs,
-      },
-      notable: result.closed + result.failed > 0 || result.truncated,
-    }),
+    summarize: summarizeAutoClose,
   });
+}
+
+/** Aggregate log fields for a run (no ticket or organization IDs), and whether it's notable. */
+export function summarizeAutoClose(result: AutoCloseResult): {
+  fields: Record<string, number | boolean>;
+  notable: boolean;
+} {
+  return {
+    fields: {
+      checked: result.checked,
+      closed: result.closed,
+      skipped: result.skipped,
+      unchanged: result.unchanged,
+      failed: result.failed,
+      truncated: result.truncated,
+      stopped: result.stopped,
+      durationMs: result.durationMs,
+    },
+    notable: result.closed + result.failed > 0 || result.truncated,
+  };
 }
