@@ -167,4 +167,39 @@ describe('SLA sweep scheduler', () => {
     // A quiet run (nothing recorded) isn't logged at info.
     expect(logs.lines.filter((l) => l.msg === 'SLA sweep finished')).toHaveLength(1);
   });
+
+  it('beginStop is synchronous: the running sweep sees it at once and no next run starts', async () => {
+    const { sweep, runs } = controllableSweep();
+    const scheduler = createSlaSweepScheduler({ intervalMs: INTERVAL, sweep, logger });
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(INTERVAL);
+    scheduler.beginStop();
+    expect(runs[0]!.options.shouldStop?.()).toBe(true);
+    runs[0]!.finish(result({ stopped: true }));
+    await vi.advanceTimersByTimeAsync(10 * INTERVAL);
+    expect(sweep).toHaveBeenCalledOnce();
+    await scheduler.stop();
+  });
+
+  it('stops waiting at the budget and logs job.shutdown_abandoned without details', async () => {
+    const logs = captureLogs();
+    const logLevel = createLogger({ level: 'info', version: 'test', destination: logs.stream });
+    const { sweep, runs } = controllableSweep();
+    const scheduler = createSlaSweepScheduler({ intervalMs: INTERVAL, sweep, logger: logLevel });
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(INTERVAL);
+
+    let stopped = false;
+    const stopping = scheduler.stop({ budgetMs: 8_000 }).then(() => (stopped = true));
+    await vi.advanceTimersByTimeAsync(7_999);
+    expect(stopped).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await stopping;
+    expect(logs.lines.find((l) => l.msg === 'job.shutdown_abandoned')).toEqual(
+      expect.objectContaining({ level: 'warn', job: 'SLA sweep', budgetMs: 8_000 }),
+    );
+    runs[0]!.finish(); // finishing late changes nothing and schedules nothing
+    await vi.advanceTimersByTimeAsync(10 * INTERVAL);
+    expect(sweep).toHaveBeenCalledOnce();
+  });
 });

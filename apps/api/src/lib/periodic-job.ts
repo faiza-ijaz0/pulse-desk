@@ -9,9 +9,43 @@ export type PeriodicRunOptions = {
 export type PeriodicJob = {
   /** Schedules the first run one interval from now; later calls do nothing. */
   start(): void;
-  /** Cancels the next run and waits for one in progress, which stops at its next check. */
-  stop(): Promise<void>;
+  /**
+   * Synchronous: sets the stop flag and cancels the next run, so nothing new starts. A run in
+   * progress sees `shouldStop()` turn true and ends after its current unit of work.
+   */
+  beginStop(): void;
+  /**
+   * beginStop(), then waits for a run in progress, which stops at its next check. With
+   * `budgetMs`, waits at most that long: a run still going is logged as
+   * `job.shutdown_abandoned` and left to finish on its own (or die with the process).
+   */
+  stop(options?: { budgetMs?: number }): Promise<void>;
 };
+
+/**
+ * Waits for `work`, at most `budgetMs` (unbounded when undefined). Resolves true when `work`
+ * settled in time. Never rejects: callers only care whether waiting ended in time.
+ */
+export async function settleWithin(
+  work: Promise<unknown>,
+  budgetMs: number | undefined,
+): Promise<boolean> {
+  const settled = work.then(
+    () => true,
+    () => true,
+  );
+  if (budgetMs === undefined) return settled;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), Math.max(0, budgetMs));
+    timer.unref();
+  });
+  try {
+    return await Promise.race([settled, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * How often a background job runs in this process, or null when it must not: always off
@@ -81,17 +115,25 @@ export function createPeriodicJob<Result>({
     timer.unref();
   }
 
+  function beginStop(): void {
+    stopping = true;
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+  }
+
   return {
     start() {
       if (started || stopping) return;
       started = true;
       scheduleNext();
     },
-    async stop() {
-      stopping = true;
-      if (timer !== undefined) clearTimeout(timer);
-      timer = undefined;
-      await inFlight;
+    beginStop,
+    async stop({ budgetMs }: { budgetMs?: number } = {}) {
+      beginStop();
+      if (inFlight === undefined) return;
+      if (!(await settleWithin(inFlight, budgetMs))) {
+        logger.warn({ job: label, budgetMs }, 'job.shutdown_abandoned');
+      }
     },
   };
 }
