@@ -174,7 +174,7 @@ flowchart TB
     MW["Middleware chain<br/>request ID · security headers · proxy secret<br/>CORS · rate limits · Origin check · JSON-only bodies"]
     AUTH["authenticate · requireTenant<br/>requirePermission"]
     MOD["Feature modules<br/>routes → controller → service → repository"]
-    JOBS["In-process schedulers<br/>SLA breach sweep · auto-close"]
+    JOBS["Background jobs: timers or PostgreSQL leases<br/>SLA breach sweep · auto-close · session cleanup"]
     GATE["Startup action<br/>SLA pause gate"]
   end
 
@@ -523,23 +523,35 @@ the root.
 
 ## Background processing and graceful shutdown
 
-Two periodic jobs run inside the API process on a shared scheduler:
+Three recurring jobs run inside the API process:
 
 | Job              | Default interval | Work                                                                    |
 | ---------------- | ---------------- | ----------------------------------------------------------------------- |
 | SLA breach sweep | 60 seconds       | Records first-response and resolution breaches in bounded batches       |
 | Auto-close sweep | 300 seconds      | Closes quiet `SOLVED` tickets for organizations with auto-close enabled |
+| Session cleanup  | 3600 seconds     | Deletes sessions ended more than `SESSION_RETENTION_DAYS` ago           |
 
-- The first run starts one interval after the server is listening, runs never overlap, and work
-  left over from a run is picked up by the next one.
-- An interval of `0` disables a job; both are always disabled under `NODE_ENV=test`.
-- On `SIGTERM` or `SIGINT`, the API stops accepting connections and drains in-flight requests
-  (up to `SHUTDOWN_TIMEOUT_MS`). The schedulers then stop, a running sweep finishes its current
-  ticket, and only then is the database connection closed.
-- The design assumes **one API instance**. More instances remain correct because of row locks,
-  but would repeat the scanning work and need a shared rate-limit store.
+- **Two schedulers, same work.** `JOB_SCHEDULER=timer` (the default) runs the jobs on in-process
+  timers. `JOB_SCHEDULER=durable` runs them under **PostgreSQL leases** (`JobSchedule` /
+  `JobRun` tables, no Redis): one instance runs a job at a time, the schedule survives restarts,
+  failures back off, a crashed run is recovered when its lease expires, and every run is recorded.
+  If the tables are missing or don't match, durable mode falls back to the timers **visibly**
+  (`job.scheduler_fallback` with a reason code) instead of failing.
+- **Database time.** The SLA and auto-close sweeps judge deadlines against PostgreSQL's clock,
+  so instances never disagree about what is due.
+- **Safe to repeat.** Each ticket is processed in its own row-locked, conditional transaction, so
+  a repeated or overlapping run never records a breach or a closure twice.
+- An interval of `0` disables a job; all are always disabled under `NODE_ENV=test`.
+- **Shutdown.** On `SIGTERM` or `SIGINT` the jobs stop starting work at once; in parallel the
+  HTTP server drains (up to `SHUTDOWN_TIMEOUT_MS`) and a running job finishes its current ticket
+  (within `SHUTDOWN_TIMEOUT_MS − 2 s`), then the database connection closes. A backstop exits at
+  `SHUTDOWN_TIMEOUT_MS + 5 s`. The platform may kill the process sooner; in durable mode, lease
+  expiry then recovers the job.
+- **Status.** `GET /api/v1/ops/jobs` reports modes, last outcomes and 24-hour run counts to the
+  operators listed in `OPS_USER_IDS` (a 404 for everyone else).
 
-Details: [docs/architecture/overview.md](docs/architecture/overview.md#background-jobs-and-graceful-shutdown).
+Details: [docs/architecture/background-jobs.md](docs/architecture/background-jobs.md) and
+[docs/architecture/overview.md](docs/architecture/overview.md#background-jobs-and-graceful-shutdown).
 
 ## Transactions, concurrency and retries
 

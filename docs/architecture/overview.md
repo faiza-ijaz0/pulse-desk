@@ -163,9 +163,13 @@ routes → controller → service → repository → Prisma
 
 ### Background jobs and graceful shutdown
 
-There is no separate worker process. `server.ts` builds two schedulers on the shared
-`lib/periodic-job.ts` helper, the **SLA breach sweep** (`modules/sla/`) and the **auto-close
-sweep** (`modules/auto-close/`), and runs them inside the API process.
+There is no separate worker process. `server.ts` builds the **SLA breach sweep**
+(`modules/sla/`), the **auto-close sweep** (`modules/auto-close/`) and the **session cleanup**
+(`modules/session-cleanup/`) and runs them inside the API process, either on timers
+(`lib/periodic-job.ts`, the default) or under PostgreSQL leases (`lib/jobs/`,
+`JOB_SCHEDULER=durable`). The durable scheduler, its fallback states and its status endpoint
+are described in [background-jobs.md](./background-jobs.md); the shutdown sequence below applies
+to both.
 
 ```mermaid
 sequenceDiagram
@@ -182,12 +186,17 @@ sequenceDiagram
     Jobs->>DB: bounded batches, row-locked, idempotent writes
   end
   OS->>Server: SIGTERM / SIGINT
-  Server->>HTTP: close(): refuse new connections, drain in-flight requests
-  Note over HTTP: force-closes sockets after SHUTDOWN_TIMEOUT_MS (default 10 s)
-  Server->>Jobs: stop(): cancel next run, await the running one
-  Note over Jobs: a running sweep checks shouldStop() between tickets
+  Server->>Jobs: beginStop() (synchronous: no new tick, batch or ticket)
+  par drain HTTP
+    Server->>HTTP: close(): refuse new connections, drain in-flight requests
+    Note over HTTP: force-closes sockets after SHUTDOWN_TIMEOUT_MS (default 10 s)
+  and stop jobs
+    Server->>Jobs: stop(budget = SHUTDOWN_TIMEOUT_MS − 2 s)
+    Note over Jobs: a running job finishes its current ticket (durable: records interrupted, releases its lease)
+  end
   Server->>DB: $disconnect()
   Server->>OS: exit 0 (clean) or 1 (forced or failed)
+  Note over Server: backstop: exit 1 at SHUTDOWN_TIMEOUT_MS + 5 s, whatever is pending
 ```
 
 - **Scheduling:** a job is scheduled only after the previous run finishes, so runs of one
@@ -199,8 +208,10 @@ sequenceDiagram
 - **Failures:** a failed run is logged (a database outage as a `warn` "skipped" line) and the
   schedule continues. Log lines carry aggregate counts only, never customer content.
 - **Scale:** correctness across processes comes from row locks and a unique index that allows
-  one breach event per ticket and target, but the deployment assumes **one API instance**; more
-  instances would repeat the scanning work (see D5 and [deployment.md](../deployment.md)).
+  one breach event per ticket and target. In timer mode more instances would repeat the
+  scanning work; in durable mode a lease lets one instance run each job at a time. The
+  deployment still assumes **one API instance** for the in-memory rate limits (see D5 and
+  [deployment.md](../deployment.md)).
 - `unhandledRejection` and `uncaughtException` trigger the same shutdown with exit code 1.
 
 ## 5. Multi-tenancy and authorization

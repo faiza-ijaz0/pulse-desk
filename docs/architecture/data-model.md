@@ -15,6 +15,11 @@
 | **Organization**         | The tenant                | `slug` is unique. `ticketSequence` issues per-org ticket numbers (#1, #2, …).                                                                                                           |
 | **OrganizationDeletion** | Deletion tombstone        | Append-only record that an organization was deleted: its ID and slug, the deleting user's ID, request ID, counts and time. No foreign keys, so it outlives both. See "Audit integrity". |
 
+- **`JobSchedule`**, **`JobRun`**: the durable background-job scheduler's state (one row per
+  job; one row per claimed run). Global: the jobs sweep every organization. They hold timestamps,
+  counters, aggregate counts and error codes only, never customer data. Used only with
+  `JOB_SCHEDULER=durable`; constraints and design in [background-jobs.md](./background-jobs.md).
+
 ### Tenant-scoped (every row has `organizationId`)
 
 | Entity                  | Purpose                                            | Key relationships / constraints                                                                                                                                         |
@@ -705,3 +710,19 @@ invitations back into open ones, their links valid again for a later API.
 | `Invitation_role_check`                                                                                                                        | Nobody is invited as `OWNER`.                                                               |
 | `Invitation_single_outcome_check`                                                                                                              | Accepted or revoked, never both; an acceptor implies acceptance.                            |
 | `Invitation_acceptedByUserId_fkey` — `ON DELETE SET NULL`                                                                                      | Who accepted, kept while the account exists.                                                |
+
+Added for durable background jobs (migration `20261209000000_durable_jobs`; see
+[background-jobs.md](./background-jobs.md)). The durable scheduler's startup probe checks the
+lease-related ones and falls back to timers (`SCHEMA_MISMATCH`) if any is missing.
+
+| Constraint                                                                                                                                             | Purpose                                                                                   |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| `JobRun_one_running_per_job_key` — partial unique index on `("jobName") WHERE "status" = 'running'`                                                    | At most one running run per job, whatever the application does.                           |
+| `JobRun_retention_idx` — partial index on `("finishedAt") WHERE "status" <> 'running'`                                                                 | Retention's scan: finished runs, oldest first.                                            |
+| `JobSchedule_lease_consistent`                                                                                                                         | Lease owner, expiry and current run are set together or not at all.                       |
+| `JobSchedule_name_format`                                                                                                                              | Job names are lower case, digits and dashes (2–63 characters).                            |
+| `JobSchedule_last_status`, `JobRun_status`                                                                                                             | Statuses come from a fixed set (CHECK, not an enum, so adding one needs no `ALTER TYPE`). |
+| `JobSchedule_fence_nonnegative`, `JobSchedule_failures_nonnegative`, `JobRun_fence_positive`, `JobRun_attempt_positive`, `JobRun_duration_nonnegative` | Counters and durations stay in range.                                                     |
+| `JobSchedule_error_code_format`, `JobRun_error_code_format`                                                                                            | Error codes are codes (`^[A-Z0-9_]{1,64}$`), never messages.                              |
+| `JobRun_finished_iff_done`                                                                                                                             | A run has `finishedAt` exactly when it is no longer running.                              |
+| `JobRun_summary_object`                                                                                                                                | A run's summary is a JSON object.                                                         |

@@ -36,9 +36,9 @@ Browser ──HTTPS──▶ Vercel (static SPA + reverse proxy) ──HTTPS + s
   Vercel.
 - **Exactly one API instance.** Rate limits use an in-memory store, so they only hold with a
   single instance (no Redis; overview D12). The SLA breach sweep, the auto-close sweep and the
-  session cleanup run inside the API process on timers; with more instances they stay correct
-  (row locks, `SKIP LOCKED`), but every instance would repeat the work. See "Background jobs:
-  limits and costs".
+  session cleanup run inside the API process: on timers by default, or under PostgreSQL leases
+  with `JOB_SCHEDULER=durable`, where one instance runs each job at a time. Either way they stay
+  correct with more instances (row locks, `SKIP LOCKED`). See "Background jobs".
 
 ## Configuration in the repository
 
@@ -414,31 +414,36 @@ following:
 
 ### Railway environment variables
 
-| Variable                            | Value                                                                                                                                    |
-| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `NODE_ENV`                          | `production`                                                                                                                             |
-| `DATABASE_URL`                      | Neon **pooled** connection string (secret)                                                                                               |
-| `SESSION_SECRET`                    | Generated value (secret). Rotating it signs everyone out and invalidates open invitation links.                                          |
-| `SESSION_COOKIE_NAME`               | `__Host-pd_sid` (required in production)                                                                                                 |
-| `SESSION_COOKIE_SECURE`             | `true` (required in production)                                                                                                          |
-| `WEB_ORIGIN`                        | The exact public origin of the Vercel site, with no path or trailing slash. Comma-separate several.                                      |
-| `TRUST_PROXY_HOPS`                  | Currently `1`. **Unverified**: see "Client IPs and `TRUST_PROXY_HOPS`" before relying on per-client rate limits or logged IPs.           |
-| `PROXY_SHARED_SECRET`               | Generated value (secret). Identical to the Vercel value.                                                                                 |
-| `PROXY_DIAGNOSTIC_USER_IDS`         | **Leave unset.** Set only during a hop-count measurement (see "Client IPs and `TRUST_PROXY_HOPS`"), then unset again.                    |
-| `API_HOST`                          | `0.0.0.0`                                                                                                                                |
-| `API_PORT`                          | The port Railway routes to (see above).                                                                                                  |
-| `LOG_LEVEL`                         | `info`                                                                                                                                   |
-| `APP_VERSION`                       | Optional: the release tag or commit SHA (shown by `/health`).                                                                            |
-| `RATE_LIMIT_GLOBAL_PER_MINUTE`      | Optional. Default **`300`** requests per minute per client IP (`GET /health` is exempt). Per-client only if `TRUST_PROXY_HOPS` is right. |
-| `SHUTDOWN_TIMEOUT_MS`               | Optional. Default **`10000`**: how long in-flight requests get on `SIGTERM`. Keep it below Railway's shutdown grace period.              |
-| `SLA_SWEEP_INTERVAL_SECONDS`        | Optional. Default **`60`** (0–3600; `0` = off). Never runs with `NODE_ENV=test`.                                                         |
-| `SLA_SWEEP_BATCH_SIZE`              | Optional. Default **`100`** (1–1000); at most 10 batches per SLA target per run.                                                         |
-| `AUTO_CLOSE_SWEEP_INTERVAL_SECONDS` | Optional. Default **`300`** (0–3600; `0` = off).                                                                                         |
-| `AUTO_CLOSE_BATCH_SIZE`             | Optional. Default **`100`** (1–1000); at most 10 batches per run.                                                                        |
-| `SESSION_CLEANUP_INTERVAL_SECONDS`  | Optional. Default **`3600`** (0–86400; `0` = off). Deletes sessions ended over `SESSION_RETENTION_DAYS` ago; never an active one.        |
-| `SESSION_CLEANUP_BATCH_SIZE`        | Optional. Default **`500`** (1–5000); at most 10 batches per run.                                                                        |
-| `SESSION_RETENTION_DAYS`            | Optional. Default **`30`** (1–365): how long ended sessions are kept before deletion.                                                    |
-| `SLA_PAUSE_GATE_ACTION`             | Currently `none`. `activate` or `deactivate` runs once at startup, before the server listens (see "SLA pause gate" above). Idempotent.   |
+| Variable                              | Value                                                                                                                                                                                                                                                                                                                                 |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NODE_ENV`                            | `production`                                                                                                                                                                                                                                                                                                                          |
+| `DATABASE_URL`                        | Neon **pooled** connection string (secret)                                                                                                                                                                                                                                                                                            |
+| `SESSION_SECRET`                      | Generated value (secret). Rotating it signs everyone out and invalidates open invitation links.                                                                                                                                                                                                                                       |
+| `SESSION_COOKIE_NAME`                 | `__Host-pd_sid` (required in production)                                                                                                                                                                                                                                                                                              |
+| `SESSION_COOKIE_SECURE`               | `true` (required in production)                                                                                                                                                                                                                                                                                                       |
+| `WEB_ORIGIN`                          | The exact public origin of the Vercel site, with no path or trailing slash. Comma-separate several.                                                                                                                                                                                                                                   |
+| `TRUST_PROXY_HOPS`                    | Currently `1`. **Unverified**: see "Client IPs and `TRUST_PROXY_HOPS`" before relying on per-client rate limits or logged IPs.                                                                                                                                                                                                        |
+| `PROXY_SHARED_SECRET`                 | Generated value (secret). Identical to the Vercel value.                                                                                                                                                                                                                                                                              |
+| `PROXY_DIAGNOSTIC_USER_IDS`           | **Leave unset.** Set only during a hop-count measurement (see "Client IPs and `TRUST_PROXY_HOPS`"), then unset again.                                                                                                                                                                                                                 |
+| `API_HOST`                            | `0.0.0.0`                                                                                                                                                                                                                                                                                                                             |
+| `API_PORT`                            | The port Railway routes to (see above).                                                                                                                                                                                                                                                                                               |
+| `LOG_LEVEL`                           | `info`                                                                                                                                                                                                                                                                                                                                |
+| `APP_VERSION`                         | Optional: the release tag or commit SHA (shown by `/health`).                                                                                                                                                                                                                                                                         |
+| `RATE_LIMIT_GLOBAL_PER_MINUTE`        | Optional. Default **`300`** requests per minute per client IP (`GET /health` is exempt). Per-client only if `TRUST_PROXY_HOPS` is right.                                                                                                                                                                                              |
+| `SHUTDOWN_TIMEOUT_MS`                 | Optional. Default **`10000`**: how long in-flight requests get on `SIGTERM`; background jobs get this minus 2 s, and the process exits by this plus 5 s. Railway's documented default grace period is **0 s**, so this is best effort unless `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` is at least this plus 6 s (see "Background jobs"). |
+| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | Railway's own setting: seconds between `SIGTERM` and `SIGKILL` (documented default **`0`**). Currently **`16`**, saved 2026-12-09; it applies from the next deployment.                                                                                                                                                               |
+| `JOB_SCHEDULER`                       | Optional. Default **`timer`**. `durable` runs the jobs under PostgreSQL leases once the `20261209000000_durable_jobs` migration is applied; see "Background jobs: durable scheduler".                                                                                                                                                 |
+| `JOB_LEASE_SECONDS`                   | Optional. Default **`120`** (90–600). Durable mode only: heartbeat every lease/8, a run stops itself 75 s after its last confirmed heartbeat.                                                                                                                                                                                         |
+| `JOB_RUN_RETENTION_DAYS`              | Optional. Default **`14`** (1–365). Durable mode only: finished `JobRun` rows older than this are pruned daily; running ones never.                                                                                                                                                                                                   |
+| `OPS_USER_IDS`                        | Optional, **leave unset** unless an operator needs `GET /api/v1/ops/jobs` (comma-separated user UUIDs, at most 5). Independent of `PROXY_DIAGNOSTIC_USER_IDS`.                                                                                                                                                                        |
+| `SLA_SWEEP_INTERVAL_SECONDS`          | Optional. Default **`60`** (0–3600; `0` = off). Never runs with `NODE_ENV=test`.                                                                                                                                                                                                                                                      |
+| `SLA_SWEEP_BATCH_SIZE`                | Optional. Default **`100`** (1–1000); at most 10 batches per SLA target per run.                                                                                                                                                                                                                                                      |
+| `AUTO_CLOSE_SWEEP_INTERVAL_SECONDS`   | Optional. Default **`300`** (0–3600; `0` = off).                                                                                                                                                                                                                                                                                      |
+| `AUTO_CLOSE_BATCH_SIZE`               | Optional. Default **`100`** (1–1000); at most 10 batches per run.                                                                                                                                                                                                                                                                     |
+| `SESSION_CLEANUP_INTERVAL_SECONDS`    | Optional. Default **`3600`** (0–86400; `0` = off). Deletes sessions ended over `SESSION_RETENTION_DAYS` ago; never an active one.                                                                                                                                                                                                     |
+| `SESSION_CLEANUP_BATCH_SIZE`          | Optional. Default **`500`** (1–5000); at most 10 batches per run.                                                                                                                                                                                                                                                                     |
+| `SESSION_RETENTION_DAYS`              | Optional. Default **`30`** (1–365): how long ended sessions are kept before deletion.                                                                                                                                                                                                                                                 |
+| `SLA_PAUSE_GATE_ACTION`               | Currently `none`. `activate` or `deactivate` runs once at startup, before the server listens (see "SLA pause gate" above). Idempotent.                                                                                                                                                                                                |
 
 `SESSION_IDLE_TIMEOUT_MINUTES`, `SESSION_ABSOLUTE_TIMEOUT_DAYS`,
 `RATE_LIMIT_AUTH_PER_15_MINUTES` and `RATE_LIMIT_ACCOUNT_PER_15_MINUTES` are also optional; their
@@ -577,8 +582,12 @@ quiet time:
 
 ## Background jobs: limits and costs
 
-Three jobs run on timers **inside the API process** (`apps/api/src/lib/periodic-job.ts`): no
-overlap between runs, bounded batches per run, and a graceful stop on shutdown.
+Three jobs run **inside the API process**: on timers by default (`JOB_SCHEDULER=timer`,
+`apps/api/src/lib/periodic-job.ts`), or under PostgreSQL leases (`JOB_SCHEDULER=durable`,
+`apps/api/src/lib/jobs/`; design in
+[docs/architecture/background-jobs.md](architecture/background-jobs.md)). Either way: no overlap
+between runs, bounded batches per run, and a stop on shutdown that finishes the current ticket.
+The SLA and auto-close sweeps judge deadlines against PostgreSQL's time, in both modes.
 
 | Job              | Default interval | Bound per run                       | What it does                                                  |
 | ---------------- | ---------------- | ----------------------------------- | ------------------------------------------------------------- |
@@ -589,7 +598,8 @@ overlap between runs, bounded batches per run, and a graceful stop on shutdown.
 Limitations:
 
 - **No scheduler outside the process.** If the API is down, nothing runs; each job catches up on
-  its next run (a breach is recorded late, not lost).
+  its next run (a breach is recorded late, not lost). In durable mode the schedule survives
+  restarts: an overdue job runs on the first tick after startup instead of one interval later.
 - **Single instance assumed.** More replicas stay correct (row locks, `SKIP LOCKED`) but repeat
   the scanning, and the in-memory rate limits split per instance.
 - **A run can be truncated** by its batch bound; the rest waits for the next run (logged as
@@ -613,6 +623,64 @@ Limitations:
   shows _"Connecting to PulseDesk…"_ meanwhile; after ≈ 45 s of retries it shows _"PulseDesk isn't
   responding"_ with **Try again**. Sign-in forms that fail once with _"starting up or briefly
   unavailable"_ are not resubmitted automatically.
+
+## Background jobs: durable scheduler
+
+Timer mode stays the default; durable mode is opt-in, per environment, and reversible with one
+variable. Every step below that touches production needs its own approval.
+
+### Rollout
+
+1. **Apply the migration** `20261209000000_durable_jobs` (Step 2, `pnpm db:deploy` with the Neon
+   **direct** connection). It only adds `JobSchedule` and `JobRun`; the running API (any mode)
+   ignores them. Verify read-only: `pnpm --filter @pulsedesk/db exec prisma migrate status`
+   reports no pending migration.
+2. **Deploy** the release with `JOB_SCHEDULER` unset (timer mode). Database time for the sweeps is
+   live from here. Check `/health`, `/health/ready` and the startup logs: `job.scheduler_started`
+   with `activeMode: "timer"`.
+3. **Optional:** set `OPS_USER_IDS` to an operator's own user ID, to read
+   `GET /api/v1/ops/jobs` (signed in, through the Vercel site). Anyone else gets a 404.
+4. **Switch:** set `JOB_SCHEDULER=durable` (Railway redeploys). Expect, in the logs:
+   `job.scheduler_started` with `activeMode: "durable"`, then `job.finished` lines (info when a
+   run did something; quiet runs are debug). In the status report: `activeMode: "durable"`,
+   `sla-sweep` with a `lastSucceededAt` that moves every minute, `session-cleanup` with
+   `enabled: false` (its interval is 0 in production), nothing `overdue` or `stuck`.
+5. **Watch for a day.** `runsLast24h` should show about 1440 `succeeded` SLA runs and few or no
+   `failed` / `abandoned` ones.
+
+During a deploy's overlap the old instance (timers or leases) and the new one may both sweep:
+that is safe (per-ticket idempotency), as it always was.
+
+### Troubleshooting
+
+| Symptom (logs or status)                                           | Meaning and action                                                                                                                                                                                                                                          |
+| ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `job.scheduler_fallback`, `activeMode: "durable-fallback"`         | Durable was requested but can't run; the timers run instead. `reason`: `TABLES_MISSING` (apply the migration), `SCHEMA_MISMATCH` (migration incomplete or edited), `PERMISSION_DENIED` (database role), `INIT_FAILED` (see `errorCode`). Fix, then restart. |
+| `job.scheduler_initializing`, `activeMode: "durable-initializing"` | The database was unreachable at startup; it retries (up to every 60 s) and starts durable mode by itself once it answers. No job runs meanwhile.                                                                                                            |
+| `job.lease_lost` / `job.abandoned_recovered`                       | A run lost its lease (stall, kill, slow heartbeat); another claim took over. Occasional ones after deploys are expected.                                                                                                                                    |
+| `job.failed`, rising `consecutiveFailures`                         | The job body failed; retried after 30 s, 60 s, … up to its interval. `lastErrorCode` says why (a SQLSTATE or Prisma code).                                                                                                                                  |
+| `job.handler_stuck`, `stuck: true`                                 | A handler hasn't returned long after its deadline (likely a hung connection). Alert only: restart the API to clear it.                                                                                                                                      |
+| `overdue: true`                                                    | The job hasn't run for over max(2 × interval, lease). Check for any of the above.                                                                                                                                                                           |
+| `stateAvailable: false`                                            | The status couldn't read the tables just now (`stateErrorCode`); the jobs themselves may still be fine.                                                                                                                                                     |
+
+### Rollback to timer mode
+
+- **Unset `JOB_SCHEDULER`** (or set `timer`): Railway redeploys and the timers run. The tables
+  stay; a lease left behind just expires. Switching back to durable later resumes from the stored
+  schedule.
+- Rolling back the **API release** (to `3f900a2` or earlier) also reverts the sweeps to the
+  application clock; the new tables are ignored.
+- Dropping the tables needs a new, reviewed migration (steps in the migration's header comment),
+  only once no instance runs durable mode. Never `prisma migrate reset`.
+
+### Shutdown and Railway's grace period
+
+Railway's documented default between `SIGTERM` and `SIGKILL` is **0 seconds**
+(`RAILWAY_DEPLOYMENT_DRAINING_SECONDS`). PulseDesk has **16 s** saved (2026-12-09), which applies
+from the deployment after it was saved; it covers `SHUTDOWN_TIMEOUT_MS` (10 s) plus the 5 s
+hard-exit backstop. Even so, **graceful shutdown is best effort**: a run killed mid-way is
+recovered when its lease expires (≤ 120 s), marked `abandoned`, and run again. That lease-expiry
+recovery, not the grace period, is the correctness guarantee.
 
 ## Verify after deploying
 
@@ -751,6 +819,8 @@ curl -sI "$WEB/api/v1/auth/session"   # API: default-src 'none' from helmet, not
   **an SLA pause gate that is `ACTIVE` must be deactivated, and that confirmed, before rolling
   back to an API older than M8** (below). Rolling back between gate-aware versions (M9 or
   later) needs no such step.
+- **Background jobs:** to leave durable mode, unset `JOB_SCHEDULER` (see "Background jobs:
+  durable scheduler"); no database step is needed.
 - **Order:** roll back the web app first (Vercel: promote the previous deployment), then the
   API (Railway: redeploy the previous deployment). The new web app validates the new API's
   responses strictly, so it can't run against an older API. Then repeat checks 2 and 4.
