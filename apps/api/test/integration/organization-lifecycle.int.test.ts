@@ -3,6 +3,7 @@ import type { Database } from '@pulsedesk/db';
 import { authSessionSchema, problemDetailsSchema } from '@pulsedesk/shared';
 import supertest, { type Response } from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { describeLoggedError } from '../db-error-diagnostics.ts';
 import {
   PASSWORD,
   addMember,
@@ -53,16 +54,18 @@ async function activeOrganizationOf(client: Browser) {
   return authSessionSchema.parse(res.body).activeOrganization;
 }
 
-/** Never a 500; on failure the message carries the server's logged error code for that request. */
+/**
+ * Never a 500; on failure the message carries the server's logged error code for that request
+ * and, for a database error, its SQLSTATE and masked message (test/db-error-diagnostics.ts).
+ */
 function NO_500(res: Response) {
   const requestId = (res.body as { requestId?: unknown }).requestId;
   const logged = built.logs.lines.find(
     (line) => line.requestId === requestId && 'errorCode' in line,
   );
-  expect(
-    res.status,
-    `${JSON.stringify(res.body)} errorCode=${JSON.stringify(logged?.errorCode ?? 'none')}`,
-  ).toBeLessThan(500);
+  expect(res.status, `${JSON.stringify(res.body)} ${describeLoggedError(logged)}`).toBeLessThan(
+    500,
+  );
 }
 
 /* ─── Leave ─────────────────────────────────────────────────────────────────── */
