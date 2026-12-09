@@ -358,10 +358,73 @@ describe('SLA sweep service', () => {
       logger: silent,
       batchSize: 10,
     });
-    let processed = 0;
-    const result = await service.sweep({ shouldStop: () => processed++ >= 1 });
+    // Stop once the first ticket is done: the check before the second ticket ends the run.
+    const result = await service.sweep({
+      shouldStop: () => tickets[0]!.firstResponseBreachedAt !== null,
+    });
     expect(result).toMatchObject({ checked: 1, stopped: true });
     expect(tickets[0]!.firstResponseBreachedAt).not.toBeNull();
     expect(tickets[1]!.firstResponseBreachedAt).toBeNull();
+  });
+
+  it('checks before every batch: once stopped, it starts no further candidate query', async () => {
+    const tickets = [1, 2, 3].map((m) => fakeTicket({ firstResponseDueAt: at(m) }));
+    const { repository, calls } = fakeRepository(tickets);
+    const service = createSlaSweepService({
+      repository,
+      clock: clockAt(at(100)),
+      logger: silent,
+      batchSize: 1,
+    });
+    const result = await service.sweep({
+      shouldStop: () => tickets[0]!.firstResponseBreachedAt !== null,
+    });
+    expect(result).toMatchObject({ checked: 1, stopped: true });
+    expect(calls).toHaveLength(1); // the second batch was never read
+
+    const { repository: untouched, calls: none } = fakeRepository([fakeTicket()]);
+    const stoppedAtOnce = await createSlaSweepService({
+      repository: untouched,
+      clock: clockAt(at(100)),
+      logger: silent,
+      batchSize: 10,
+    }).sweep({ shouldStop: () => true });
+    expect(stoppedAtOnce).toMatchObject({ checked: 0, stopped: true });
+    expect(none).toEqual([]);
+  });
+
+  it('judges every ticket against the time source (database time), not the instance clock', async () => {
+    const ticket = fakeTicket();
+    const { repository, created } = fakeRepository([ticket]);
+    const service = createSlaSweepService({
+      repository,
+      clock: clockAt(at(0)), // a lagging instance clock: nothing would be due yet
+      timeSource: { now: () => Promise.resolve(at(100)) },
+      logger: silent,
+      batchSize: 10,
+    });
+    const result = await service.sweep();
+    expect(result.recorded.firstResponse).toBe(1);
+    expect(created[0]!.at).toEqual(at(100));
+    expect(ticket.firstResponseBreachedAt).toEqual(at(100));
+  });
+
+  it('fails the run when the database time cannot be read, touching nothing', async () => {
+    const ticket = fakeTicket();
+    const { repository, calls } = fakeRepository([ticket]);
+    const outage = new Prisma.PrismaClientKnownRequestError('down', {
+      code: 'P1001',
+      clientVersion: 'test',
+    });
+    const service = createSlaSweepService({
+      repository,
+      clock: clockAt(at(100)),
+      timeSource: { now: () => Promise.reject(outage) },
+      logger: silent,
+      batchSize: 10,
+    });
+    await expect(service.sweep()).rejects.toBe(outage);
+    expect(calls).toEqual([]);
+    expect(ticket.firstResponseBreachedAt).toBeNull();
   });
 });

@@ -1,6 +1,7 @@
 import { databaseUnavailableCode, prismaErrorCode } from '@pulsedesk/db';
 import { transitionTicketStatus } from '@pulsedesk/shared';
 import type { Clock } from '../../lib/clock.ts';
+import type { TimeSource } from '../../lib/db-time.ts';
 import type { PeriodicRunOptions } from '../../lib/periodic-job.ts';
 import type { Logger } from '../../lib/logger.ts';
 import type {
@@ -78,12 +79,18 @@ export type AutoCloseResult = {
 export function createAutoCloseService({
   repository,
   clock,
+  timeSource,
   logger,
   batchSize,
   maxBatches = DEFAULT_MAX_BATCHES,
 }: {
   repository: AutoCloseRepository;
   clock: Clock;
+  /**
+   * Where a run reads its "now". The API passes PostgreSQL's time (lib/db-time.ts), so every
+   * instance judges deadlines against the same clock; without one, `clock` is used (tests).
+   */
+  timeSource?: TimeSource;
   logger: Logger;
   batchSize: number;
   maxBatches?: number;
@@ -103,7 +110,7 @@ export function createAutoCloseService({
       const stop = shouldStop ?? (() => false);
       const startedAt = performance.now();
       // One "now" per run: every ticket in it is judged against the same moment.
-      const now = clock.now();
+      const now = timeSource ? await timeSource.now() : clock.now();
       const result: AutoCloseResult = {
         checked: 0,
         closed: 0,
@@ -119,6 +126,11 @@ export function createAutoCloseService({
       batches: for (let batch = 0; ; batch++) {
         if (batch === maxBatches) {
           result.truncated = true;
+          break;
+        }
+        // Before every batch query too: once stopped, the run reads nothing more.
+        if (stop()) {
+          result.stopped = true;
           break;
         }
         const candidates = await repository.findCandidates(now, after, batchSize);

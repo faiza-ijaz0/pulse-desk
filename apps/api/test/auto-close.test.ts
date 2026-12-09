@@ -331,10 +331,43 @@ describe('auto-close service', () => {
   it('stops between tickets when asked to (shutdown)', async () => {
     const tickets = [ticket({ solvedAt: at(-2) }), ticket({ solvedAt: at(-1) })];
     const { repository } = fakeRepository(tickets);
-    let calls = 0;
-    const result = await service(repository, at(60)).sweep({ shouldStop: () => calls++ >= 1 });
+    // Stop once the first ticket is closed: the check before the second ticket ends the run.
+    const result = await service(repository, at(60)).sweep({
+      shouldStop: () => tickets[0]!.status === 'CLOSED',
+    });
     expect(result).toMatchObject({ checked: 1, closed: 1, stopped: true });
     expect(tickets[1]!.status).toBe('SOLVED');
+  });
+
+  it('checks before every batch: once stopped, it starts no further candidate query', async () => {
+    const tickets = [ticket({ solvedAt: at(-3) }), ticket({ solvedAt: at(-2) })];
+    const { repository, calls } = fakeRepository(tickets);
+    const result = await service(repository, at(60), { batchSize: 1 }).sweep({
+      shouldStop: () => tickets[0]!.status === 'CLOSED',
+    });
+    expect(result).toMatchObject({ checked: 1, closed: 1, stopped: true });
+    expect(calls).toHaveLength(1);
+
+    const { repository: untouched, calls: none } = fakeRepository([ticket()]);
+    expect(await service(untouched, at(60)).sweep({ shouldStop: () => true })).toMatchObject({
+      checked: 0,
+      stopped: true,
+    });
+    expect(none).toEqual([]);
+  });
+
+  it('judges deadlines against the time source (database time), not the instance clock', async () => {
+    const due = ticket({ solvedAt: at(-1) });
+    const { repository } = fakeRepository([due]);
+    const result = await createAutoCloseService({
+      repository,
+      clock: { now: () => at(-100) }, // a lagging instance clock: nothing would be due yet
+      timeSource: { now: () => Promise.resolve(at(60)) },
+      logger: silent,
+      batchSize: 100,
+    }).sweep();
+    expect(result.closed).toBe(1);
+    expect(due.status).toBe('CLOSED');
   });
 });
 

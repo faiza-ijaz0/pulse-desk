@@ -1,6 +1,7 @@
 import { databaseUnavailableCode, prismaErrorCode } from '@pulsedesk/db';
 import { evaluateSla, type SlaTicketState } from '@pulsedesk/shared';
 import type { Clock } from '../../lib/clock.ts';
+import type { TimeSource } from '../../lib/db-time.ts';
 import type { Logger } from '../../lib/logger.ts';
 import type {
   BreachEventType,
@@ -72,7 +73,10 @@ export type SlaSweepResult = {
 };
 
 export type SweepOptions = {
-  /** Checked between tickets: a shutdown ends the run after the current ticket. */
+  /**
+   * Checked before every batch and every ticket: a shutdown (or a lost job lease) ends the run
+   * after the current ticket, without starting another batch query.
+   */
   shouldStop?: () => boolean;
 };
 
@@ -88,12 +92,18 @@ export type SweepOptions = {
 export function createSlaSweepService({
   repository,
   clock,
+  timeSource,
   logger,
   batchSize,
   maxBatchesPerTarget = DEFAULT_MAX_BATCHES_PER_TARGET,
 }: {
   repository: SlaSweepRepository;
   clock: Clock;
+  /**
+   * Where a run reads its "now". The API passes PostgreSQL's time (lib/db-time.ts), so every
+   * instance judges breaches against the same clock; without one, `clock` is used (tests).
+   */
+  timeSource?: TimeSource;
   logger: Logger;
   batchSize: number;
   maxBatchesPerTarget?: number;
@@ -120,7 +130,7 @@ export function createSlaSweepService({
     async sweep({ shouldStop = () => false }: SweepOptions = {}): Promise<SlaSweepResult> {
       const startedAt = performance.now();
       // One "now" per run: every ticket in it is judged against the same moment.
-      const now = clock.now();
+      const now = timeSource ? await timeSource.now() : clock.now();
       const result: SlaSweepResult = {
         checked: 0,
         recorded: { firstResponse: 0, resolution: 0 },
@@ -137,6 +147,10 @@ export function createSlaSweepService({
           if (batch === maxBatchesPerTarget) {
             result.truncated = true;
             break;
+          }
+          if (shouldStop()) {
+            result.stopped = true;
+            break sweeping;
           }
           const candidates = await repository.findCandidates(target, now, after, batchSize);
           for (const candidate of candidates) {

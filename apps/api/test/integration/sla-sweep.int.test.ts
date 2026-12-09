@@ -1,6 +1,7 @@
 import { createPrismaClient, type Database, type TicketPriority } from '@pulsedesk/db';
 import { ticketDetailResponseSchema } from '@pulsedesk/shared';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createDatabaseTimeSource } from '../../src/lib/db-time.ts';
 import { createLogger } from '../../src/lib/logger.ts';
 import { createSlaSweepRepository } from '../../src/modules/sla/sla-sweep.repository.ts';
 import { createSlaSweepService } from '../../src/modules/sla/sla-sweep.service.ts';
@@ -441,5 +442,47 @@ describe('SLA breach sweep', () => {
     expect(
       (await breachEvents(orgA, ticket.id)).filter((e) => e.type === 'SLA_FIRST_RESPONSE_BREACHED'),
     ).toHaveLength(1);
+  });
+});
+
+// Last in this file on purpose: it sweeps at the database's real "now", so every earlier
+// window's leftovers are overdue too. It only asserts on its own ticket.
+describe('SLA breach sweep on database time', () => {
+  it('records a breach that is due by PostgreSQL time although the instance clock lags an hour', async () => {
+    const dbNow = await createDatabaseTimeSource(db).now();
+    // The database runs on this machine: its "now" must be the real instant, not shifted by
+    // its TimeZone (see fromEpochMs in db-time.ts). Deadlines below are relative to it.
+    expect(Math.abs(dbNow.getTime() - Date.now())).toBeLessThan(5_000);
+    const ticket = await ticketIn(orgA, {
+      createdAt: new Date(dbNow.getTime() - 60 * MINUTE),
+      firstResponseDueAt: new Date(dbNow.getTime() - MINUTE),
+      resolutionDueAt: null,
+    });
+    const notYetDue = await ticketIn(orgA, {
+      createdAt: new Date(dbNow.getTime() - MINUTE),
+      firstResponseDueAt: new Date(dbNow.getTime() + 30 * MINUTE),
+      resolutionDueAt: null,
+    });
+    const lagging = new Date(dbNow.getTime() - 60 * MINUTE);
+
+    // On the lagging instance clock alone the ticket isn't due yet.
+    await sweeper(lagging).sweep();
+    expect((await stored(orgA, ticket.id)).firstResponseBreachedAt).toBeNull();
+
+    const service = createSlaSweepService({
+      repository: createSlaSweepRepository(db),
+      clock: { now: () => lagging },
+      timeSource: createDatabaseTimeSource(db),
+      logger: silent,
+      batchSize: 100,
+    });
+    await service.sweep();
+    const after = await stored(orgA, ticket.id);
+    expect(after.firstResponseBreachedAt).not.toBeNull();
+    // Stamped with the database's time, never the instance's.
+    expect(after.firstResponseBreachedAt!.getTime()).toBeGreaterThanOrEqual(dbNow.getTime());
+    expect(await breachEvents(orgA, ticket.id)).toHaveLength(1);
+    // Database time is not "later than everything": a deadline 30 minutes ahead stays open.
+    expect((await stored(orgA, notYetDue.id)).firstResponseBreachedAt).toBeNull();
   });
 });

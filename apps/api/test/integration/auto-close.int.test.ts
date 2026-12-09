@@ -5,6 +5,7 @@ import {
   ticketDetailResponseSchema,
 } from '@pulsedesk/shared';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createDatabaseTimeSource } from '../../src/lib/db-time.ts';
 import { createLogger } from '../../src/lib/logger.ts';
 import { createAutoCloseRepository } from '../../src/modules/auto-close/auto-close.repository.ts';
 import { createAutoCloseService } from '../../src/modules/auto-close/auto-close.service.ts';
@@ -359,5 +360,39 @@ describe('auto-close settings API', () => {
       expect(res.status, JSON.stringify(body)).toBe(400);
       expect(problemDetailsSchema.parse(res.body).code).toBe('VALIDATION_FAILED');
     }
+  });
+});
+
+// Last in this file on purpose: it sweeps at the database's real "now", so earlier windows'
+// leftovers are due too. It only asserts on its own ticket.
+describe('auto-close on database time', () => {
+  it('closes a ticket due by PostgreSQL time although the instance clock lags an hour', async () => {
+    await setAutoClose(orgA, true, 60);
+    const dbNow = await createDatabaseTimeSource(db).now();
+    // The database runs on this machine: its "now" must be the real instant, not shifted by
+    // its TimeZone (see fromEpochMs in db-time.ts). Times below are relative to it.
+    expect(Math.abs(dbNow.getTime() - Date.now())).toBeLessThan(5_000);
+    const quietSince = new Date(dbNow.getTime() - 61 * MINUTE);
+    const ticket = await ticketIn(orgA, { solvedAt: quietSince, updatedAt: quietSince });
+    const recentlySolved = new Date(dbNow.getTime() - 30 * MINUTE);
+    const notYetDue = await ticketIn(orgA, { solvedAt: recentlySolved, updatedAt: recentlySolved });
+    const lagging = new Date(dbNow.getTime() - 60 * MINUTE);
+
+    await sweeper(lagging).sweep();
+    expect((await stored(orgA, ticket.id)).status).toBe('SOLVED');
+
+    await createAutoCloseService({
+      repository: createAutoCloseRepository(db),
+      clock: { now: () => lagging },
+      timeSource: createDatabaseTimeSource(db),
+      logger: silent,
+      batchSize: 100,
+    }).sweep();
+    const after = await stored(orgA, ticket.id);
+    expect(after.status).toBe('CLOSED');
+    expect(after.closedAt!.getTime()).toBeGreaterThanOrEqual(dbNow.getTime());
+    expect(await closeEvents(orgA, ticket.id)).toHaveLength(1);
+    // Solved 30 minutes ago with a 60-minute window: not due by database time either.
+    expect((await stored(orgA, notYetDue.id)).status).toBe('SOLVED');
   });
 });
