@@ -8,6 +8,7 @@ import {
   passwordChangeRateLimits,
 } from './http/middleware/rate-limit.ts';
 import type { Clock } from './lib/clock.ts';
+import type { JobsStatusReport } from './lib/jobs/background-jobs.ts';
 import type { Logger } from './lib/logger.ts';
 import { createAccountController } from './modules/account/account.controller.ts';
 import { createAccountRepository } from './modules/account/account.repository.ts';
@@ -45,6 +46,7 @@ import { membersRoutes } from './modules/members/members.routes.ts';
 import { createMembersService } from './modules/members/members.service.ts';
 import { createOrganizationsController } from './modules/organizations/organizations.controller.ts';
 import { createOrganizationsRepository } from './modules/organizations/organizations.repository.ts';
+import { opsRoutes } from './modules/ops/ops.routes.ts';
 import { organizationsRoutes } from './modules/organizations/organizations.routes.ts';
 import { createOrganizationsService } from './modules/organizations/organizations.service.ts';
 import { createSearchController } from './modules/search/search.controller.ts';
@@ -72,6 +74,8 @@ export type ApiRouterDependencies = {
   db: Database;
   logger: Logger;
   clock: Clock;
+  /** The background-job status report behind GET /ops/jobs (OPS_USER_IDS only). */
+  jobsStatus?: () => Promise<JobsStatusReport>;
 };
 
 /**
@@ -79,7 +83,13 @@ export type ApiRouterDependencies = {
  * The session cookie is resolved once for all routes; tenant-scoped routes additionally
  * require a current membership in the session's active organization.
  */
-export function createApiRouter({ env, db, logger, clock }: ApiRouterDependencies): Router {
+export function createApiRouter({
+  env,
+  db,
+  logger,
+  clock,
+  jobsStatus,
+}: ApiRouterDependencies): Router {
   const cookie = sessionCookieConfig(env);
   const authService = createAuthService({
     repository: createAuthRepository(db),
@@ -109,6 +119,7 @@ export function createApiRouter({ env, db, logger, clock }: ApiRouterDependencie
   const router = Router();
   router.use(authenticate(authService, cookie));
   router.use(authRoutes(createAuthController({ service: authService, cookie, clock }), limits));
+  if (jobsStatus) router.use(opsRoutes({ allowedUserIds: env.OPS_USER_IDS, jobsStatus }));
   router.use(
     accountRoutes(
       createAccountController({
