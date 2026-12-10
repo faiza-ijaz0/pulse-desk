@@ -1,5 +1,5 @@
 import { createPrismaClient } from '@pulsedesk/db';
-import { resetTestDatabase } from '@pulsedesk/db/testing';
+import { prepareRuntimeRole, resetTestDatabase } from '@pulsedesk/db/testing';
 import { systemClock } from '../../src/lib/clock.ts';
 import { createLogger } from '../../src/lib/logger.ts';
 import { createSlaPauseGateRepository } from '../../src/modules/sla/sla-pause-gate.repository.ts';
@@ -8,6 +8,7 @@ import { createSlaPauseGateService } from '../../src/modules/sla/sla-pause-gate.
 export default async function setup(): Promise<void> {
   const url = resetTestDatabase();
 
+  // As the owner, like the deploy step that activates it in production.
   // A freshly migrated database starts with the SLA pause gate DORMANT (M9). The suites assume
   // the M8 behaviour (pausing in effect), so activate it once, on the empty database, through
   // the same service the API uses. Gate tests that need DORMANT switch it and restore ACTIVE.
@@ -25,4 +26,7 @@ export default async function setup(): Promise<void> {
   } finally {
     await db.$disconnect();
   }
+
+  // After the reset (it recreates the tables), so the runtime role's grants cover them.
+  await prepareRuntimeRole();
 }

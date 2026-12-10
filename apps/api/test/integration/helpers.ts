@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createPrismaClient, loadWorkspaceEnv, type Database, type Role } from '@pulsedesk/db';
-import { assertSafeTestDatabase } from '@pulsedesk/db/testing';
+import { assertSafeTestDatabase, runtimeTestDatabase } from '@pulsedesk/db/testing';
 import request from 'supertest';
 import { createApiRouter } from '../../src/api-router.ts';
 import { createApp } from '../../src/app.ts';
@@ -15,14 +15,28 @@ loadWorkspaceEnv();
 export const TEST_EMAIL_DOMAIN = 'int.pulsedesk.test';
 export const PASSWORD = 'integration-test-password';
 
-/** The test database, after the same safety check the reset applies (these tests write to it). */
+/**
+ * The connection the application under test uses, after the same safety checks the reset
+ * applies (these tests write to it): the restricted runtime role when
+ * `TEST_RUNTIME_DATABASE_URL` is set (always in CI), otherwise the owner, as before Phase 3.
+ */
 export function testDatabaseUrl(): string {
+  return runtimeTestDatabase(process.env)?.url ?? assertSafeTestDatabase(process.env).url;
+}
+
+/** The owner of the test database, for the few checks that need owner rights (e.g. TRUNCATE). */
+export function testOwnerDatabaseUrl(): string {
   return assertSafeTestDatabase(process.env).url;
 }
 
 /** A real client against the test database, with the tenant guard on (as in development). */
 export function createTestDb(): Database {
   return createPrismaClient({ connectionString: testDatabaseUrl(), tenantGuard: true });
+}
+
+/** Like createTestDb, but connected as the owner: only for checks that need owner rights. */
+export function createOwnerTestDb(): Database {
+  return createPrismaClient({ connectionString: testOwnerDatabaseUrl(), tenantGuard: true });
 }
 
 /**
