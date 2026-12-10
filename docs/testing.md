@@ -36,8 +36,35 @@ pnpm test:integration (Vitest "integration" projects in packages/db, then apps/a
     (shared helper: `@pulsedesk/db/testing`)
      └─ apps/api only: activate the SLA pause gate (M9) on the empty database, so suites
         run with pausing in effect; sla-pause-gate.int.test.ts switches it and restores ACTIVE
+     └─ prepare the restricted runtime role, if TEST_RUNTIME_DATABASE_URL is set (see below)
      └─ tests create uniquely-named organizations and clean up after themselves
 ```
+
+**Runtime role (Phase 3, database-level tenant security).** The API will connect as a role that
+is not the owner and has no `BYPASSRLS`, so PostgreSQL row-level security applies to it.
+`TEST_RUNTIME_DATABASE_URL` names that role on the **same** database as `TEST_DATABASE_URL`
+(`runtimeTestDatabase` in `packages/db/src/test-database-target.ts` refuses another server,
+database or port, the owner's own name, a missing password and redirecting parameters). When
+it is set:
+
+- the reset still runs as the owner; `prepareRuntimeRole` (`@pulsedesk/db/testing`) then
+  creates the role if the owner may create roles (CI's container user, a disposable local
+  cluster) or tells you the one-time `CREATE ROLE` to run as a superuser; refuses an existing
+  role with any privileged attribute, any membership or anything it owns; and grants `SELECT,
+INSERT, UPDATE, DELETE` on the `public` tables only (never `_prisma_migrations`), after every
+  reset because the reset recreates the tables;
+- `apps/api` integration suites run the whole app as that role (`testDatabaseUrl()`); the few
+  checks that need owner rights use `createOwnerTestDb()` explicitly;
+- `packages/db/test/rls-isolation.int.test.ts` proves the RLS mechanics Phase 3 relies on, on a
+  disposable `rls_harness` schema with the planned policy shape: cross-tenant SELECT/INSERT/
+  UPDATE/DELETE, missing, empty and malformed context, transaction-local context, a pool of one
+  connection (pg and Prisma), concurrent tenants, and a SECURITY DEFINER discovery function;
+- `packages/db/test/runtime-role.int.test.ts` pins the role's limits on the real schema (no DDL,
+  `TRUNCATE`, trigger or RLS changes, migration history, role or database creation, `SET ROLE`
+  to the owner) and the list of tables M3 will put under RLS.
+
+Unset, suites connect as the owner as before and the two RLS files are skipped; under CI
+(`CI=true`) an unset runtime URL is an error, so CI can't silently stop testing it.
 
 The SLA pause gate is global state. A freshly migrated database starts `DORMANT`;
 `packages/db` suites leave it so (the seed tests switch it only with no seeded tickets present
@@ -150,7 +177,8 @@ component tests, not percentages.
 `.github/workflows/ci.yml` runs on every push to `main` and every pull request:
 
 1. **verify** — frozen-lockfile install → format check → lint → typecheck → unit/component
-   tests → database integration tests (PostgreSQL 17 service container) → `db:deploy` and
+   tests → database integration tests (PostgreSQL 18 service container, API as the restricted
+   runtime role) → `db:deploy` and
    `db:seed` (twice, proving it is repeatable) against a separate application database →
    production builds.
 2. **e2e** — after `verify` passes, with its own PostgreSQL service: build → Playwright
