@@ -1,13 +1,23 @@
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import pg from 'pg';
 import { loadWorkspaceEnv } from './env.ts';
-import { assertSafeTestDatabase, describeTarget } from './test-database-target.ts';
+import {
+  RUNTIME_DATABASE_URL_VARIABLE,
+  assertSafeTestDatabase,
+  describeTarget,
+  runtimeTestDatabase,
+  type RuntimeTestDatabase,
+} from './test-database-target.ts';
 
 export {
+  RUNTIME_DATABASE_URL_VARIABLE,
   TEST_DATABASE_NAME,
   UnsafeTestDatabaseError,
   assertSafeTestDatabase,
   describeTarget,
+  runtimeTestDatabase,
+  type RuntimeTestDatabase,
 } from './test-database-target.ts';
 
 /**
@@ -34,4 +44,107 @@ export function resetTestDatabase(): string {
     stdio: 'inherit',
   });
   return url;
+}
+
+/** What the runtime role may do in the test database: data access only, never DDL. */
+const RUNTIME_TABLE_PRIVILEGES = 'SELECT, INSERT, UPDATE, DELETE';
+
+/**
+ * Prepares the restricted runtime role (`TEST_RUNTIME_DATABASE_URL`) on the freshly reset test
+ * database, so suites can connect as the role the API will use once RLS is enabled (Phase 3):
+ * - creates it only when the owner may create roles (CI's container user; a disposable local
+ *   cluster), and otherwise explains the one-time bootstrap without printing any password;
+ * - refuses an existing role with any privileged attribute, any role membership, or ownership
+ *   of anything in this database, so tests can never pass by accident as a privileged role;
+ * - grants data access on the `public` tables (not `_prisma_migrations`). The reset recreates
+ *   the tables, so this runs after every reset; it is idempotent.
+ * Returns undefined when the variable is unset (then suites keep connecting as the owner),
+ * except under CI, where a missing runtime role is an error.
+ */
+export async function prepareRuntimeRole(): Promise<RuntimeTestDatabase | undefined> {
+  loadWorkspaceEnv();
+  const runtime = runtimeTestDatabase(process.env);
+  if (!runtime) {
+    if (process.env.CI === 'true') {
+      throw new Error(`${RUNTIME_DATABASE_URL_VARIABLE} must be set in CI.`);
+    }
+    process.stdout.write(
+      `${RUNTIME_DATABASE_URL_VARIABLE} is not set: integration suites connect as the owner.\n`,
+    );
+    return undefined;
+  }
+  const { url: ownerUrl } = assertSafeTestDatabase(process.env);
+  const owner = new pg.Client({ connectionString: ownerUrl });
+  await owner.connect();
+  try {
+    const role = owner.escapeIdentifier(runtime.role);
+    const existing = await owner.query<{
+      privileged: boolean;
+      memberships: number;
+      owned: number;
+    }>(
+      `SELECT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication) AS privileged,
+              (SELECT count(*)::int FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid) AS memberships,
+              (SELECT count(*)::int FROM pg_catalog.pg_class c WHERE c.relowner = r.oid)
+                + (SELECT count(*)::int FROM pg_catalog.pg_namespace n WHERE n.nspowner = r.oid)
+                + (SELECT count(*)::int FROM pg_catalog.pg_proc p WHERE p.proowner = r.oid) AS owned
+         FROM pg_catalog.pg_roles r WHERE r.rolname = $1`,
+      [runtime.role],
+    );
+    const found = existing.rows[0];
+    if (!found) {
+      const canCreate = await owner.query<{ allowed: boolean }>(
+        `SELECT (rolsuper OR rolcreaterole) AS allowed FROM pg_catalog.pg_roles WHERE rolname = current_user`,
+      );
+      if (!canCreate.rows[0]?.allowed) {
+        throw new Error(
+          `The runtime role "${runtime.role}" does not exist, and the owner of ${describeTarget(runtime.target)} ` +
+            'may not create roles. Create it once as a superuser, with the password from ' +
+            `${RUNTIME_DATABASE_URL_VARIABLE}:\n  CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB ` +
+            "NOCREATEROLE NOBYPASSRLS NOREPLICATION NOINHERIT PASSWORD '<password>';",
+        );
+      }
+      const password = decodeURIComponent(new URL(runtime.url).password);
+      await owner.query(
+        `CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION NOINHERIT PASSWORD ${owner.escapeLiteral(password)}`,
+      );
+    } else if (found.privileged || found.memberships > 0 || found.owned > 0) {
+      throw new Error(
+        `The runtime role "${runtime.role}" must be a plain login role: no SUPERUSER, BYPASSRLS, ` +
+          'CREATEROLE, CREATEDB or REPLICATION, no role memberships, and owning nothing here.',
+      );
+    }
+
+    const database = owner.escapeIdentifier(runtime.target.database);
+    await owner.query(`GRANT CONNECT ON DATABASE ${database} TO ${role}`);
+    await owner.query(`GRANT USAGE ON SCHEMA public TO ${role}`);
+    await owner.query(
+      `GRANT ${RUNTIME_TABLE_PRIVILEGES} ON ALL TABLES IN SCHEMA public TO ${role}`,
+    );
+    await owner.query(`REVOKE ALL ON TABLE public."_prisma_migrations" FROM ${role}`);
+  } finally {
+    await owner.end();
+  }
+
+  // Prove the role logs in and is what the checks above required, from its own session.
+  const self = new pg.Client({ connectionString: runtime.url });
+  await self.connect();
+  try {
+    const me = await self.query<{ user: string; bypass: boolean; superuser: boolean }>(
+      `SELECT current_user AS "user", rolbypassrls AS bypass, rolsuper AS superuser
+         FROM pg_catalog.pg_roles WHERE rolname = current_user`,
+    );
+    const row = me.rows[0];
+    if (row?.user !== runtime.role || row.bypass || row.superuser) {
+      throw new Error(
+        `Connected through ${RUNTIME_DATABASE_URL_VARIABLE} but not as a restricted role.`,
+      );
+    }
+  } finally {
+    await self.end();
+  }
+  process.stdout.write(
+    `Runtime role "${runtime.role}" ready on ${describeTarget(runtime.target)} (no BYPASSRLS, not an owner).\n`,
+  );
+  return runtime;
 }

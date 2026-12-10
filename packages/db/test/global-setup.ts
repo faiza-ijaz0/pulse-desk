@@ -1,5 +1,6 @@
-import { resetTestDatabase } from '../src/testing.ts';
+import { prepareRuntimeRole, resetTestDatabase } from '../src/testing.ts';
 
-export default function setup(): void {
+export default async function setup(): Promise<void> {
   resetTestDatabase();
+  await prepareRuntimeRole();
 }
