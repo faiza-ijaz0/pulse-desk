@@ -5,8 +5,11 @@ import {
   PASSWORD,
   buildIntegrationApp,
   cleanupTestData,
+  createOwnerTestDb,
   createTestDb,
   registerOwner,
+  testDatabaseUrl,
+  testOwnerDatabaseUrl,
 } from './helpers.ts';
 
 let db: Database;
@@ -99,10 +102,27 @@ describe('the audit log is append-only', () => {
     expect(await readEntry(entry.id, org.organizationId)).toEqual(entry);
   });
 
-  it('refuses TRUNCATE', async () => {
-    await expect(db.$executeRaw`TRUNCATE "AuditLog"`).rejects.toThrow(APPEND_ONLY);
-    await expect(db.$executeRaw`TRUNCATE "OrganizationDeletion"`).rejects.toThrow(APPEND_ONLY);
+  // TRUNCATE needs the TRUNCATE privilege, which only the owner holds: the trigger is the
+  // last line for a privileged role, and the runtime role never gets that far.
+  it('refuses TRUNCATE, even by the owner', async () => {
+    const owner = createOwnerTestDb();
+    try {
+      await expect(owner.$executeRaw`TRUNCATE "AuditLog"`).rejects.toThrow(APPEND_ONLY);
+      await expect(owner.$executeRaw`TRUNCATE "OrganizationDeletion"`).rejects.toThrow(APPEND_ONLY);
+    } finally {
+      await owner.$disconnect();
+    }
   });
+
+  it.skipIf(testDatabaseUrl() === testOwnerDatabaseUrl())(
+    'denies TRUNCATE to the runtime role outright',
+    async () => {
+      await expect(db.$executeRaw`TRUNCATE "AuditLog"`).rejects.toThrow(/permission denied/);
+      await expect(db.$executeRaw`TRUNCATE "OrganizationDeletion"`).rejects.toThrow(
+        /permission denied/,
+      );
+    },
+  );
 
   it('still lets the actor foreign key clear the actor when a user is deleted', async () => {
     const org = await registerOwner(built.app, 'audit-actor');
