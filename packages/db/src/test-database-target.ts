@@ -165,3 +165,66 @@ export function assertSafeTestDatabase(
   const target = { host: test.host, port: test.port, database: test.database };
   return { url: test.url, target };
 }
+
+/**
+ * The restricted runtime role the integration suites connect as (Phase 3, M1): a login role
+ * that is not the owner and has no BYPASSRLS, so row-level security applies to it. Optional
+ * locally; CI sets it (and the setup refuses to run without it when `CI=true`).
+ */
+export const RUNTIME_DATABASE_URL_VARIABLE = 'TEST_RUNTIME_DATABASE_URL';
+
+/** PostgreSQL role names this harness accepts: plain identifiers, safe to quote and log. */
+const ROLE_NAME = /^[a-z_][a-z0-9_]{0,62}$/;
+
+export type RuntimeTestDatabase = { url: string; role: string; target: DatabaseTarget };
+
+/**
+ * Validates `env.TEST_RUNTIME_DATABASE_URL`: it must reach exactly the database
+ * `TEST_DATABASE_URL` does (which must itself pass `assertSafeTestDatabase`), as a different,
+ * plainly named role with a password. Returns undefined when the variable is unset.
+ */
+export function runtimeTestDatabase(
+  env: Readonly<Record<string, string | undefined>>,
+  check: TestDatabaseCheck = { developmentUrl: 'required' },
+): RuntimeTestDatabase | undefined {
+  const value = env[RUNTIME_DATABASE_URL_VARIABLE];
+  if (value === undefined || value.trim() === '') return undefined;
+
+  const owner = assertSafeTestDatabase(env, check);
+  const runtime = parse(RUNTIME_DATABASE_URL_VARIABLE, value);
+  const unknown = runtime.parameters.find((key) => !ALLOWED_TEST_PARAMETERS.has(key));
+  if (unknown) {
+    throw new UnsafeTestDatabaseError(
+      `${RUNTIME_DATABASE_URL_VARIABLE} has an unsupported query parameter "${unknown}".`,
+    );
+  }
+  if (!sameTarget(parse('TEST_DATABASE_URL', owner.url), runtime)) {
+    throw new UnsafeTestDatabaseError(
+      `${RUNTIME_DATABASE_URL_VARIABLE} must reach the same database as TEST_DATABASE_URL (${describeTarget(owner.target)}).`,
+    );
+  }
+  const role = decodeUser(new URL(value).username);
+  const ownerRole = decodeUser(new URL(owner.url).username);
+  if (!ROLE_NAME.test(role)) {
+    throw new UnsafeTestDatabaseError(
+      `${RUNTIME_DATABASE_URL_VARIABLE} must name a role made of lower-case letters, digits and underscores.`,
+    );
+  }
+  if (role === ownerRole) {
+    throw new UnsafeTestDatabaseError(
+      `${RUNTIME_DATABASE_URL_VARIABLE} must use a different role from TEST_DATABASE_URL (the owner).`,
+    );
+  }
+  if (new URL(value).password === '') {
+    throw new UnsafeTestDatabaseError(`${RUNTIME_DATABASE_URL_VARIABLE} must include a password.`);
+  }
+  return { url: value, role, target: owner.target };
+}
+
+function decodeUser(user: string): string {
+  try {
+    return decodeURIComponent(user);
+  } catch {
+    throw new UnsafeTestDatabaseError('A test database URL has a malformed user name.');
+  }
+}

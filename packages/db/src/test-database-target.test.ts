@@ -7,6 +7,7 @@ import {
   UnsafeTestDatabaseError,
   assertSafeTestDatabase,
   describeTarget,
+  runtimeTestDatabase,
   type TestDatabaseCheck,
 } from './test-database-target.ts';
 
@@ -371,5 +372,75 @@ describe('shell variables and .env', () => {
     vi.stubEnv('DATABASE_URL', 'postgresql://x:y@127.0.0.1:5433/pulsedesk_test');
     loadWorkspaceEnv(root);
     expect(refusal(process.env)).toMatch(/same database/);
+  });
+});
+
+describe('runtimeTestDatabase', () => {
+  const RUNTIME = 'postgresql://pulsedesk_app:app-secret@localhost:5433/pulsedesk_test';
+  const env = (runtime: string | undefined) => ({
+    DATABASE_URL: DEV,
+    TEST_DATABASE_URL: TEST,
+    TEST_RUNTIME_DATABASE_URL: runtime,
+  });
+  const refused = (runtime: string): string => {
+    try {
+      runtimeTestDatabase(env(runtime));
+    } catch (error) {
+      expect(error).toBeInstanceOf(UnsafeTestDatabaseError);
+      return (error as Error).message;
+    }
+    throw new Error('expected the runtime URL to be refused');
+  };
+
+  it('is optional: undefined when unset or blank', () => {
+    expect(runtimeTestDatabase(env(undefined))).toBeUndefined();
+    expect(runtimeTestDatabase(env('  '))).toBeUndefined();
+  });
+
+  it('accepts another role on the same database, reporting the role and target only', () => {
+    const result = runtimeTestDatabase(env(RUNTIME));
+    expect(result).toEqual({
+      url: RUNTIME,
+      role: 'pulsedesk_app',
+      target: { host: 'localhost', port: 5433, database: 'pulsedesk_test' },
+    });
+  });
+
+  it('treats local spellings of the host as the same server', () => {
+    const url = 'postgresql://pulsedesk_app:app-secret@127.0.0.1:5433/pulsedesk_test';
+    expect(runtimeTestDatabase(env(url))?.role).toBe('pulsedesk_app');
+  });
+
+  it('still requires a safe TEST_DATABASE_URL', () => {
+    expect(() => runtimeTestDatabase({ ...env(RUNTIME), TEST_DATABASE_URL: DEV })).toThrow(
+      UnsafeTestDatabaseError,
+    );
+  });
+
+  it.each([
+    ['another port', 'postgresql://pulsedesk_app:p@localhost:5434/pulsedesk_test', /same database/],
+    ['another database', 'postgresql://pulsedesk_app:p@localhost:5433/pulsedesk', /same database/],
+    [
+      'a remote host',
+      'postgresql://pulsedesk_app:p@db.example.com:5433/pulsedesk_test',
+      /same database/,
+    ],
+    ['the owner role', 'postgresql://dev:other@localhost:5433/pulsedesk_test', /different role/],
+    ['no password', 'postgresql://pulsedesk_app@localhost:5433/pulsedesk_test', /password/],
+    ['a quoted-looking role', 'postgresql://App%22x:p@localhost:5433/pulsedesk_test', /lower-case/],
+    ['a redirecting parameter', `${RUNTIME}?host=elsewhere`, /can change the target/],
+    [
+      'an unknown parameter',
+      `${RUNTIME}?options=-c%20role%3Dpostgres`,
+      /unsupported query parameter/,
+    ],
+    ['no port', 'postgresql://pulsedesk_app:p@localhost/pulsedesk_test', /port explicitly/],
+  ])('refuses %s', (_label, url, message) => {
+    expect(refused(url)).toMatch(message);
+  });
+
+  it('never puts the URL or its password in an error', () => {
+    const message = refused('postgresql://pulsedesk_app:app-secret@localhost:5434/pulsedesk_test');
+    expect(message).not.toMatch(/app-secret|postgresql:\/\//);
   });
 });
