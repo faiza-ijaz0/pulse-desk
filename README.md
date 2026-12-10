@@ -627,11 +627,11 @@ More detail: [docs/testing.md](docs/testing.md).
 pull request:
 
 1. **verify**: install with a frozen lockfile, format check, lint, typecheck, unit tests,
-   database and API integration tests against a PostgreSQL 17 service container, then
+   database and API integration tests against a PostgreSQL 18 service container, then
    `db:deploy` and `db:seed` (twice, to prove the seed is repeatable) on a separate application
    database, and the production builds.
 2. **e2e**: after `verify` succeeds, installs Chromium, builds the apps and runs the Playwright
-   suite against its own disposable PostgreSQL 17 container. The Playwright report is uploaded
+   suite against its own disposable PostgreSQL 18 container. The Playwright report is uploaded
    when the job fails.
 
 ## Local development

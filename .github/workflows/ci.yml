@@ -21,7 +21,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_USER: pulsedesk
           POSTGRES_PASSWORD: pulsedesk_ci_password
@@ -40,6 +40,10 @@ jobs:
       # pulsedesk (created below) receives `db:deploy` and `db:seed` exactly as a developer runs them.
       TEST_DATABASE_URL: postgresql://pulsedesk:pulsedesk_ci_password@localhost:5432/pulsedesk_test
       DATABASE_URL: postgresql://pulsedesk:pulsedesk_ci_password@localhost:5432/pulsedesk
+      # Phase 3: the integration suites run the API as this restricted role (no BYPASSRLS, not
+      # an owner). The global setup creates it in the service container (POSTGRES_USER is a
+      # superuser there) and grants it data access after each reset; migrations stay the owner's.
+      TEST_RUNTIME_DATABASE_URL: postgresql://pulsedesk_app:pulsedesk_app_ci_password@localhost:5432/pulsedesk_test
 
     steps:
       - uses: actions/checkout@v5
@@ -115,7 +119,7 @@ jobs:
     # The suite signs up real users through the API, so it needs a disposable database.
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_USER: pulsedesk
           POSTGRES_PASSWORD: pulsedesk_ci_password
