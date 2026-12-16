@@ -25,18 +25,24 @@ export function createSessionCleanupRepository(db: Database) {
      * Deletes at most `limit` ended sessions and returns how many it deleted. Rows locked by
      * a concurrent request (e.g. a sign-out of that session) are skipped, so the job never
      * waits on user traffic; the next batch or run picks them up.
+     *
+     * The batch is chosen once, in a MATERIALIZED CTE, and the delete joins to it. Written as
+     * `WHERE "id" IN (SELECT … LIMIT n FOR UPDATE SKIP LOCKED)`, a nested-loop semi-join could
+     * re-run the subquery for every outer row, each run picking (and locking) fresh rows, so
+     * one statement deleted far more than `limit` (seen: LIMIT 2 deleted 7).
      */
     deleteEndedBatch(cutoffs: SessionCleanupCutoffs, limit: number): Promise<number> {
       return db.$executeRaw`
-        DELETE FROM "Session"
-        WHERE "id" IN (
+        WITH "batch" AS MATERIALIZED (
           SELECT "id" FROM "Session"
           WHERE ("revokedAt" IS NOT NULL AND "revokedAt" < ${utcTimestamp(cutoffs.revokedBefore)})
              OR "expiresAt" < ${utcTimestamp(cutoffs.expiredBefore)}
              OR "lastSeenAt" < ${utcTimestamp(cutoffs.lastSeenBefore)}
           LIMIT ${limit}
           FOR UPDATE SKIP LOCKED
-        )`;
+        )
+        DELETE FROM "Session" USING "batch"
+        WHERE "Session"."id" = "batch"."id"`;
     },
   };
 }

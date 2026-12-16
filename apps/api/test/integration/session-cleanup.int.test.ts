@@ -1,7 +1,18 @@
 import { randomBytes } from 'node:crypto';
+import {
+  Prisma,
+  dbContext,
+  runWithDbContext,
+  type Database,
+  type TransactionClient,
+} from '@pulsedesk/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { utcTimestamp } from '../../src/lib/sql-time.ts';
 import { createSessionCleanupRepository } from '../../src/modules/session-cleanup/session-cleanup.repository.ts';
-import { createSessionCleanupService } from '../../src/modules/session-cleanup/session-cleanup.service.ts';
+import {
+  createSessionCleanupService,
+  sessionCleanupCutoffs,
+} from '../../src/modules/session-cleanup/session-cleanup.service.ts';
 import {
   type AppDatabase,
   browser,
@@ -169,5 +180,110 @@ describe('session cleanup', () => {
     await holder;
     await cleanupService(now).cleanup({ shouldStop: () => false });
     expect(await db.session.count({ where: { id: due.id } })).toBe(0);
+  });
+
+  // Regression (M2.6 Stage B): the batch used to be `"id" IN (SELECT … LIMIT n FOR UPDATE
+  // SKIP LOCKED)`. A nested-loop semi-join re-runs that subquery for every outer row, each run
+  // locking fresh rows, so one statement deleted every due session (LIMIT 2 deleted 7).
+  it('deletes at most one batch per statement, even when the planner picks a nested loop', async () => {
+    const owner = await registerOwner(built.app, 'cleanup-nested-loop');
+    const now = new Date();
+    const old = { lastSeenAt: ago(now, 60 * DAY), expiresAt: ago(now, 45 * DAY) };
+    // Clear anything already due so the counts below are exact.
+    await cleanupService(now, 1000, 100).cleanup({ shouldStop: () => false });
+    for (let i = 0; i < 7; i++) await session(owner.userId, old);
+    const cutoffs = sessionCleanupCutoffs(now, {
+      retentionDays: RETENTION_DAYS,
+      idleTimeoutMinutes: IDLE_MINUTES,
+    });
+    const dueOfOwner = () =>
+      db.session.count({ where: { userId: owner.userId, expiresAt: { lt: now } } });
+
+    // The statement before the fix, verbatim, with a batch of 2.
+    const previousBatch = Prisma.sql`
+        DELETE FROM "Session"
+        WHERE "id" IN (
+          SELECT "id" FROM "Session"
+          WHERE ("revokedAt" IS NOT NULL AND "revokedAt" < ${utcTimestamp(cutoffs.revokedBefore)})
+             OR "expiresAt" < ${utcTimestamp(cutoffs.expiredBefore)}
+             OR "lastSeenAt" < ${utcTimestamp(cutoffs.lastSeenBefore)}
+          LIMIT ${2}
+          FOR UPDATE SKIP LOCKED
+        )`;
+
+    /**
+     * `work` in one transaction of the cleanup's own operation (session-cleanup) on the
+     * application client, with every way to run the batch subquery only once switched off for
+     * this transaction only: joins can be nested loops only, the subquery can't be made unique
+     * (sort, hash aggregate) to drive the join, and its rows can't be cached (Materialize,
+     * Memoize). Always rolled back: the callback never returns normally (it throws on purpose
+     * after `work`, or with whatever `work` threw), so the transaction can't commit, and the
+     * SET LOCAL settings end with it.
+     */
+    const ROLLED_BACK = new Error('rolled back on purpose');
+    const NESTED_LOOPS_ONLY = [
+      Prisma.sql`SET LOCAL enable_nestloop = on`,
+      Prisma.sql`SET LOCAL enable_hashjoin = off`,
+      Prisma.sql`SET LOCAL enable_mergejoin = off`,
+      Prisma.sql`SET LOCAL enable_sort = off`,
+      Prisma.sql`SET LOCAL enable_hashagg = off`,
+      Prisma.sql`SET LOCAL enable_material = off`,
+      Prisma.sql`SET LOCAL enable_memoize = off`,
+    ];
+    async function withNestedLoops<T>(work: (tx: TransactionClient) => Promise<T>): Promise<T> {
+      let result: { value: T } | undefined;
+      const outcome = await runWithDbContext(dbContext.system('session-cleanup'), () =>
+        appDb.$transaction(async (tx) => {
+          for (const setting of NESTED_LOOPS_ONLY) await tx.$executeRaw(setting);
+          result = { value: await work(tx) };
+          throw ROLLED_BACK;
+        }),
+      ).catch((error: unknown) => error);
+      expect(outcome).toBe(ROLLED_BACK);
+      return result!.value;
+    }
+
+    // Before the fix, the plan as executed (EXPLAIN ANALYZE runs the DELETE; rolled back): a
+    // semi-join that re-runs the LIMIT 2 subquery for each outer row, with nothing caching it.
+    const plan = await withNestedLoops(async (tx) =>
+      (
+        await tx.$queryRaw<{ 'QUERY PLAN': string }[]>(
+          Prisma.sql`EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) ${previousBatch}`,
+        )
+      ).map((row) => row['QUERY PLAN']),
+    );
+    const planText = plan.join('\n');
+    expect(planText).toContain('Nested Loop Semi Join');
+    const limits = plan.filter((line) => /->\s+Limit \(/.test(line));
+    expect(limits, planText).toHaveLength(1);
+    const limitLoops = Number(/loops=(\d+)/.exec(limits[0]!)?.[1]);
+    expect(limitLoops, planText).toBeGreaterThan(1);
+    expect(planText).not.toMatch(/Materialize|Memoize/);
+    expect(await dueOfOwner()).toBe(7); // rolled back
+
+    // Executed on its own (rolled back): one LIMIT 2 statement deletes more than two rows.
+    const deletedBefore = await withNestedLoops((tx) => tx.$executeRaw(previousBatch));
+    expect(deletedBefore).toBeGreaterThan(2);
+    expect(await dueOfOwner()).toBe(7); // rolled back
+
+    // The fixed repository under the same plan constraints: two at a time, never more.
+    const after = await withNestedLoops(async (tx) => {
+      // Only $executeRaw is used by the repository, so the transaction client stands in.
+      const repository = createSessionCleanupRepository(tx as unknown as Database);
+      const deleted: number[] = [];
+      for (;;) {
+        const count = await repository.deleteEndedBatch(cutoffs, 2);
+        deleted.push(count);
+        if (count < 2) break;
+      }
+      return deleted;
+    });
+    expect(after).toEqual([2, 2, 2, 1]);
+    expect(await dueOfOwner()).toBe(7); // rolled back
+
+    // And through the service as it runs in production (planner unconstrained).
+    const first = await cleanupService(now, 2, 2).cleanup({ shouldStop: () => false });
+    expect(first).toMatchObject({ deleted: 4, batches: 2, truncated: true });
+    expect(await dueOfOwner()).toBe(3);
   });
 });
