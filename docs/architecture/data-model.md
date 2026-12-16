@@ -612,13 +612,155 @@ organizations and checks that a user in org A:
 - cannot reference org B's IDs in request bodies (e.g. assign a ticket to org B's agent);
 - (planned, with real-time updates) receives no Socket.IO events for org B's rooms.
 
-### Future layer — PostgreSQL Row-Level Security (deferred)
+### Future layer — PostgreSQL Row-Level Security (Phase 3, in progress)
 
-RLS policies (`USING (organization_id = current_setting('app.org_id')::uuid)`)
-would make isolation hold even for hand-written SQL. They require every request
-to run in a transaction that sets `app.org_id` with `SET LOCAL`. That needs a
-Prisma extension and careful connection-pool handling. It's scheduled after the
-core modules exist so it can be added and benchmarked in isolation.
+RLS policies (`USING ("organizationId" = NULLIF(current_setting('app.org_id', true), '')::uuid)`)
+will make isolation hold even for hand-written SQL, for a runtime role that is not the owner
+and has no `BYPASSRLS`. No policy exists on the real tables yet, and production still
+connects as the owner. The database context below is the application side, built first.
+
+#### Database context (M2.1–M2.3: foundation and checks, inert in production)
+
+`packages/db/src/db-context.ts` carries, per async scope (AsyncLocalStorage), who a query runs
+for:
+
+| Kind     | Meaning                                                     | Applies                        |
+| -------- | ----------------------------------------------------------- | ------------------------------ |
+| `none`   | nothing established (before authentication, outside scopes) | nothing                        |
+| `user`   | a signed-in user outside any one organization               | `app.user_id`                  |
+| `tenant` | one organization, for a user or (`userId` null) the system  | `app.org_id` (+ `app.user_id`) |
+| `system` | one of a closed list of operations (`SYSTEM_OPERATIONS`)    | nothing                        |
+
+- Contexts are built only by `dbContext.user/tenant/system`, which validate UUIDs and the
+  system-operation allowlist, and are frozen. `runWithDbContext` refuses any other object
+  (a hand-made or copied context), so none can be forged. `runWithDbContext(context, fn)` enters one and **awaits `fn`
+  inside the scope**: Prisma promises are lazy (a query starts when awaited), so one awaited
+  outside its scope runs with no context.
+- Transitions only narrow: `none` → anything; `user` → the same user, that user in one
+  organization, or an allowlisted system step; `tenant` → only the same tenant (never another
+  organization); `system` → the same operation or one organization's work. Inside a
+  transaction the context can't change at all.
+- `createPrismaClient({ …, dbContext: { apply, violations } })` turns it on. Omitted (every
+  caller today), the client is inert: no checks, nothing applied, behaviour unchanged.
+  `apply: 'on'` applies the settings; `violations: 'enforce' | 'log'` decides whether a
+  missing or wrong context throws (`DbContextViolationError`) or is reported; a mistyped mode
+  is refused when the client is made. The rules (M2.3), for every model operation and all
+  four raw methods, standalone or inside a transaction:
+
+  | Context  | Raw SQL | Models it may use                                                                                       |
+  | -------- | ------- | ------------------------------------------------------------------------------------------------------- |
+  | `tenant` | yes     | any (PostgreSQL's policies decide)                                                                      |
+  | `system` | yes     | any (allowlisted operations; their functions decide)                                                    |
+  | `user`   | yes     | `CONTEXT_FREE_MODELS`, Membership, Organization, and relations among only those                         |
+  | `none`   | no      | `CONTEXT_FREE_MODELS` (User, Session, SlaPauseGate, JobSchedule, JobRun) and relations among only those |
+
+  Relations are followed wherever arguments name them (`select`, `include`, `_count`, `where`
+  with `AND`/`OR`/`NOT` and `some`/`every`/`none`/`is`, `orderBy`, nested writes), using
+  `MODEL_RELATIONS`, which a unit test keeps equal to the schema. So `user.findMany({ where:
+{ memberships: { some: … } } })` needs a context, and in a user context
+  `organization.findMany({ include: { tickets: true } })` needs a tenant one. Any model in no
+  list (including one added later) needs a tenant context: new tables fail closed. A violation
+  carries only the model, the operation, the context kind and the reason, never argument
+  values or SQL.
+
+- **Configuration (`apps/api`):** `DB_TENANT_CONTEXT` (`on`/`off`) and `DB_CONTEXT_VIOLATIONS`
+  (`enforce`/`log`). Both unset (the default, and production today): no `dbContext`, so the
+  client is inert. Either set: checks run, `apply` defaulting to `off` and violations to `log`.
+  During M2, production refuses `on` and `enforce` at startup (decision D4). Violations are
+  logged as `db_context_violation` (names only), each kind once and then at most once a minute
+  with a `suppressed` count.
+- **Tenant guard modes (M2.3):** `DB_TENANT_GUARD` (`enforce`/`log`/`off`; unset keeps the
+  default: `enforce` outside production, `off` in production). `log` runs the same detection
+  and reports `tenant_scope_violation` (names only) without changing the query or its result.
+- **How settings reach PostgreSQL**, always `set_config(…, true)` (transaction-local, so a
+  pooled connection never carries them on):
+  - standalone operations run as `[set_config, query]` in one batch transaction;
+  - `db.$transaction(fn)` and `runTransaction(db, fn, options)` open one real transaction in
+    this order: Prisma's start with its isolation level → `READ ONLY` and `SET LOCAL` timeouts
+    (`runTransaction` options) → `set_config` → the callback. PostgreSQL needs the isolation
+    level before any query; `READ ONLY` and `SET LOCAL` may follow queries, so a callback that
+    issues them itself still works;
+  - `db.$transaction([...])` prepends `set_config` and returns only the caller's results; it
+    refuses characteristics, which need an interactive transaction.
+- The client is never the bare Prisma client: `$transaction` is routed through this path, and
+  `$extends` is refused (a copy would not be routed). Operations already inside a transaction
+  are recognised from Prisma's `__internalParams.transaction`, which is not public API:
+  `packages/db/test/db-context.int.test.ts` pins it, so an upgrade that changes it fails there.
+- ESLint refuses importing the bare client or adapter outside `packages/db/src/client.ts`,
+  `$extends`, setting `app.*` with `set_config` by hand, and raw `BEGIN`/`COMMIT`/`ROLLBACK`/
+  `SAVEPOINT`.
+- **Transaction sites (M2.2):** application code (`apps/api/src`, the seed) opens every
+  transaction with `runTransaction(db, fn, options)`; ESLint refuses calling `$transaction`
+  there. Characteristics are options, not statements in the callback: the dashboard and
+  analytics pass `readOnly: true` (with Repeatable Read), the SLA pause gate its lock,
+  statement and idle-in-transaction timeouts, the job store its statement and lock timeouts
+  (the heartbeat is now an interactive transaction, since a batch can't carry them).
+  `runTransaction` calls the client's own `$transaction`, so test doubles that wrap it still
+  see every transaction. Retries (`withTransactionRetry`) re-enter `runTransaction`, so each
+  attempt applies the context again. Tests may still call `$transaction` directly to hold
+  locks while staging races. `apps/api/test/integration/transaction-sites.int.test.ts` pins
+  each site's characteristics.
+
+- **HTTP requests (M2.4).** Express hands on by calling `next()`, so a helper that awaits only
+  its own callback would leave the rest of the chain outside the context. Instead
+  `continueIn(context, next)` (`apps/api/src/http/middleware/db-context.ts`) calls `next()`
+  inside AsyncLocalStorage's `run` (`continueInDbContext`): every later middleware, the
+  handler, its promises, `next(error)` and the error handlers inherit the context until that
+  work ends, and the caller's scope is restored as soon as `next` returns, so nothing reaches
+  another request. The transition points:
+  - `authenticate` resolves the session cookie and sets **no** context: the lookup is
+    context-free, and login, register and invitation sign-up replace the caller's identity,
+    so they must not run as the cookie's user.
+  - `requireAuth` → **user** (the ID comes only from the validated session).
+  - `requireTenant` reads the membership in the user's context, then → **tenant** for the
+    session's active organization. Path, query, body and headers are never used; a failure
+    is `next(error)` and enters no tenant context.
+
+  Explicit boundaries elsewhere:
+
+  | Route or step                                  | Context                                                                         |
+  | ---------------------------------------------- | ------------------------------------------------------------------------------- |
+  | `GET /health`                                  | none (no database)                                                              |
+  | `GET /health/ready`                            | system `health` (`databaseReadinessCheck`)                                      |
+  | `GET /ops/jobs`                                | system `jobs`                                                                   |
+  | register                                       | none; the new account in its own tenant (app-generated IDs, D2), then that user |
+  | login                                          | none until the password checks out, then that user                              |
+  | logout, session lookup                         | none (Session and User are context-free)                                        |
+  | invitation preview, accept, sign-up (by token) | system `invitation-by-token`; then the user for the session                     |
+
+- **Background and system work (M2.5).** Timers and the durable runner start their callbacks
+  with no context, and each operation enters its own, one scope per call, so no context leaks
+  from one job, tick or ticket to the next. Discovery and coordination use an allowlisted
+  system operation; tenant-owned work runs in the owning organization's tenant context
+  (no user). A ticket's organization comes from the discovered `Ticket` row, never from a job
+  payload (jobs carry none), and the locked read matches `(organizationId, id)`, so a stale or
+  wrong pair finds nothing; an ID that is not a UUID fails that ticket alone. A tenant context
+  cannot switch to a system one, so none of this can start inside a request's scope.
+  Transactions, locks, retries, leases and fencing are unchanged: each tenant scope is entered
+  before its ticket's transaction (and every retry of it), never inside one.
+
+  | Operation                                                                   | Context                                                         |
+  | --------------------------------------------------------------------------- | --------------------------------------------------------------- |
+  | SLA sweep: time source, candidate queries                                   | system `sla-sweep-discovery`                                    |
+  | SLA sweep: lock, read, breach event and marker                              | tenant of the ticket's organization, one transaction per ticket |
+  | Auto-close: time source, candidate query                                    | system `auto-close-discovery`                                   |
+  | Auto-close: lock, settings, close and event                                 | tenant of the ticket's organization, one transaction per ticket |
+  | Session cleanup (each batch)                                                | system `session-cleanup`                                        |
+  | SLA pause gate: startup action, read-back, checks                           | system `sla-pause-gate`                                         |
+  | Job store (probe, seed, schedules, claim, heartbeat, finish, prune, counts) | system `jobs`, per call                                         |
+  | Job bodies                                                                  | none on entry; each enters its own (above)                      |
+  | Development seed (one transaction)                                          | system `seed`                                                   |
+  | Readiness check                                                             | system `health`                                                 |
+
+  Waiting for M3 (RLS policies and SECURITY DEFINER functions): the cross-organization
+  discovery queries, the pause gate's `LOCK TABLE "Ticket"` and its stamping and ending of
+  pauses across organizations (D5), and invitation-by-token lookups need narrowly scoped
+  SECURITY DEFINER functions once policies apply, because a system label alone grants no
+  rows. Session cleanup and the job tables hold no tenant data. The seed runs as the owner,
+  as migrations do.
+
+Next steps (M2.6 onward) run every integration suite under shadow policies in the test
+database; production stays inert (or `apply: 'off'` with `violations: 'log'`) throughout M2.
 
 ### Other isolation rules
 
