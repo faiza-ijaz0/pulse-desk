@@ -244,4 +244,59 @@ describe('parseEnv', () => {
     expect(result.problems.join()).not.toContain('hunter2-db-password');
     expect(result.problems.join()).not.toContain('short-but-secret');
   });
+
+  it('leaves the database isolation settings unset by default (the client stays inert)', () => {
+    for (const source of [base, production]) {
+      const result = parseEnv(source);
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.env.DB_TENANT_CONTEXT).toBeUndefined();
+      expect(result.env.DB_CONTEXT_VIOLATIONS).toBeUndefined();
+      expect(result.env.DB_TENANT_GUARD).toBeUndefined();
+    }
+  });
+
+  it('accepts the M2 production setting (off + log) and a log-only tenant guard', () => {
+    const result = parseEnv({
+      ...production,
+      DB_TENANT_CONTEXT: 'off',
+      DB_CONTEXT_VIOLATIONS: 'log',
+      DB_TENANT_GUARD: 'log',
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it('refuses applying or enforcing the database context in production during M2', () => {
+    const result = parseEnv({
+      ...production,
+      DB_TENANT_CONTEXT: 'on',
+      DB_CONTEXT_VIOLATIONS: 'enforce',
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.problems).toEqual([
+      'DB_TENANT_CONTEXT must not be on in production during Phase 3 M2 (use off)',
+      'DB_CONTEXT_VIOLATIONS must not be enforce in production during Phase 3 M2 (use log)',
+    ]);
+    // Outside production, both are allowed (development and the test suites).
+    expect(
+      parseEnv({ ...base, DB_TENANT_CONTEXT: 'on', DB_CONTEXT_VIOLATIONS: 'enforce' }).ok,
+    ).toBe(true);
+  });
+
+  it('rejects unknown isolation values instead of ignoring them', () => {
+    const result = parseEnv({
+      ...base,
+      DB_TENANT_CONTEXT: 'yes',
+      DB_CONTEXT_VIOLATIONS: 'warn',
+      DB_TENANT_GUARD: 'true',
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.problems.map((p) => p.split(' ')[0])).toEqual([
+      'DB_TENANT_CONTEXT',
+      'DB_CONTEXT_VIOLATIONS',
+      'DB_TENANT_GUARD',
+    ]);
+  });
 });

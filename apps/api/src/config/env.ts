@@ -154,6 +154,12 @@ export const envSchema = z
     // and `deactivate` are idempotent, so leaving one set across restarts is safe. Activate only
     // once every running API instance is gate-aware (docs/deployment.md).
     SLA_PAUSE_GATE_ACTION: z.enum(['none', 'activate', 'deactivate']).default('none'),
+
+    // Database isolation (Phase 3, M2; docs/architecture/data-model.md, "Database context").
+    // All unset (the default): the client is inert and the tenant guard keeps its default.
+    DB_TENANT_CONTEXT: z.enum(['on', 'off']).optional(),
+    DB_CONTEXT_VIOLATIONS: z.enum(['enforce', 'log']).optional(),
+    DB_TENANT_GUARD: z.enum(['enforce', 'log', 'off']).optional(),
   })
   .superRefine((env, ctx) => {
     if (env.NODE_ENV !== 'development' && env.SESSION_SECRET === PLACEHOLDER_SESSION_SECRET) {
@@ -169,6 +175,22 @@ export const envSchema = z
         code: 'custom',
         path: ['SESSION_COOKIE_SECURE'],
         message: 'must be true when SESSION_COOKIE_NAME uses the __Host- or __Secure- prefix',
+      });
+    }
+    // M2 rollout (decision D4): production may only observe. Requests don't establish a
+    // database context yet (M2.4), so applying or enforcing one would break them.
+    if (env.NODE_ENV === 'production' && env.DB_TENANT_CONTEXT === 'on') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['DB_TENANT_CONTEXT'],
+        message: 'must not be on in production during Phase 3 M2 (use off)',
+      });
+    }
+    if (env.NODE_ENV === 'production' && env.DB_CONTEXT_VIOLATIONS === 'enforce') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['DB_CONTEXT_VIOLATIONS'],
+        message: 'must not be enforce in production during Phase 3 M2 (use log)',
       });
     }
     if (env.PROXY_SHARED_SECRET !== undefined && env.PROXY_SHARED_SECRET === env.SESSION_SECRET) {

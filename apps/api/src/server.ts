@@ -16,6 +16,7 @@ import { createJobRepository } from './lib/jobs/job.repository.ts';
 import { jobIntervalMs } from './lib/periodic-job.ts';
 import { createShutdown, jobStopBudgetMs, registerProcessHandlers } from './lib/lifecycle.ts';
 import { loadEnvFile } from './lib/load-env-file.ts';
+import { databaseIsolationOptions } from './lib/database-isolation.ts';
 import { createAutoCloseRepository } from './modules/auto-close/auto-close.repository.ts';
 import {
   autoCloseIntervalMs,
@@ -67,7 +68,12 @@ async function main(): Promise<void> {
 
   // Prisma connects lazily, so a database outage doesn't stop the process from starting
   // (GET /health stays liveness-only); requests that need the database fail with a 503.
-  const db = createPrismaClient({ connectionString: env.DATABASE_URL });
+  // Database isolation (Phase 3, M2): inert unless DB_TENANT_CONTEXT, DB_CONTEXT_VIOLATIONS or
+  // DB_TENANT_GUARD is set; violations are logged by name only.
+  const db = createPrismaClient({
+    connectionString: env.DATABASE_URL,
+    ...databaseIsolationOptions(env, logger),
+  });
   // One Clock for everything in this process: ticket status writes (through the router) and
   // the SLA pause gate's activation read this same instance (M9).
   const clock = systemClock;
