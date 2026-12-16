@@ -1,6 +1,7 @@
 import {
   Prisma,
   prismaErrorCode,
+  runTransaction,
   type Database,
   type Role,
   type TransactionClient,
@@ -164,7 +165,7 @@ export function createInvitationsRepository(db: Database) {
     onUnique: () => Error,
   ): Promise<T> {
     try {
-      return await withTransactionRetry(() => db.$transaction(fn));
+      return await withTransactionRetry(() => runTransaction(db, fn));
     } catch (error) {
       if (prismaErrorCode(error) === 'P2002') throw onUnique();
       throw error;

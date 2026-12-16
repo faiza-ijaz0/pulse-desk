@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { Prisma, type Database, type TransactionClient } from '@pulsedesk/db';
+import { Prisma, runTransaction, type Database } from '@pulsedesk/db';
 import { fromEpochMs } from '../db-time.ts';
 import { withTransactionRetry } from '../transactions.ts';
 import { JobSchemaError, sanitizeErrorCode } from './job-errors.ts';
@@ -20,8 +20,16 @@ import { JobSchemaError, sanitizeErrorCode } from './job-errors.ts';
 export const JOB_STATEMENT_TIMEOUT_MS = 5_000;
 /** How long a statement may wait for a lock (e.g. a heartbeat behind a concurrent claim). */
 export const JOB_LOCK_TIMEOUT_MS = 2_000;
-/** Interactive transactions: waiting for a connection, then the whole transaction. */
-const TRANSACTION_OPTIONS = { maxWait: 2_000, timeout: 10_000 } as const;
+/**
+ * Every job transaction: waiting for a connection, then the whole transaction, and the
+ * transaction-local (SET LOCAL) timeouts that runTransaction applies before the callback.
+ */
+const TRANSACTION_OPTIONS = {
+  maxWait: 2_000,
+  timeout: 10_000,
+  statementTimeoutMs: JOB_STATEMENT_TIMEOUT_MS,
+  lockTimeoutMs: JOB_LOCK_TIMEOUT_MS,
+} as const;
 
 export type RunOutcome = 'succeeded' | 'failed' | 'interrupted';
 
@@ -150,13 +158,6 @@ function scheduleRow(row: Record<string, unknown>): JobScheduleRow {
   };
 }
 
-/** Transaction-local timeouts: they end with the transaction, so pooled connections stay clean. */
-function boundStatements(tx: Pick<TransactionClient, '$queryRaw'>) {
-  return tx.$queryRaw`
-    SELECT set_config('statement_timeout', ${String(JOB_STATEMENT_TIMEOUT_MS)}, true),
-           set_config('lock_timeout', ${String(JOB_LOCK_TIMEOUT_MS)}, true)`;
-}
-
 export function createJobRepository(db: Database): JobStore {
   return {
     async probe({ tableNames = JOB_TABLES } = {}) {
@@ -228,77 +229,83 @@ export function createJobRepository(db: Database): JobStore {
 
     claim({ name, workerId, leaseMs }) {
       return withTransactionRetry(() =>
-        db.$transaction(async (tx): Promise<ClaimResult> => {
-          await boundStatements(tx);
-          // SKIP LOCKED: a concurrent claimer holds the row, so this one simply isn't it.
-          const rows = await tx.$queryRaw<
-            {
-              fence: number | bigint;
-              currentRunId: string | null;
-              consecutiveFailures: number | bigint;
-              due: boolean;
-              free: boolean;
-            }[]
-          >`
+        runTransaction(
+          db,
+          async (tx): Promise<ClaimResult> => {
+            // SKIP LOCKED: a concurrent claimer holds the row, so this one simply isn't it.
+            const rows = await tx.$queryRaw<
+              {
+                fence: number | bigint;
+                currentRunId: string | null;
+                consecutiveFailures: number | bigint;
+                due: boolean;
+                free: boolean;
+              }[]
+            >`
             SELECT "fence", "currentRunId", "consecutiveFailures",
                    ("nextRunAt" <= now()) AS "due",
                    ("leaseExpiresAt" IS NULL OR "leaseExpiresAt" <= now()) AS "free"
             FROM "JobSchedule" WHERE "name" = ${name}
             FOR UPDATE SKIP LOCKED`;
-          const row = rows[0];
-          if (!row) return { kind: 'busy' };
-          if (!row.free) return { kind: 'held' };
-          if (!row.due) return { kind: 'not_due' };
+            const row = rows[0];
+            if (!row) return { kind: 'busy' };
+            if (!row.free) return { kind: 'held' };
+            if (!row.due) return { kind: 'not_due' };
 
-          let failures = Number(row.consecutiveFailures);
-          let recoveredAbandoned = false;
-          if (row.currentRunId !== null) {
-            // The previous holder's lease expired without a recorded outcome (a crash, a
-            // kill, a stall): its run is abandoned. Its fence is about to be superseded, so it
-            // can no longer write anything.
-            const abandoned = await tx.$executeRaw`
+            let failures = Number(row.consecutiveFailures);
+            let recoveredAbandoned = false;
+            if (row.currentRunId !== null) {
+              // The previous holder's lease expired without a recorded outcome (a crash, a
+              // kill, a stall): its run is abandoned. Its fence is about to be superseded, so it
+              // can no longer write anything.
+              const abandoned = await tx.$executeRaw`
               UPDATE "JobRun"
               SET "status" = 'abandoned', "finishedAt" = now(), "errorCode" = 'LEASE_EXPIRED',
                   "durationMs" = GREATEST(0, floor(extract(epoch FROM now() - "startedAt") * 1000))::int
               WHERE "id" = ${row.currentRunId}::uuid AND "status" = 'running'`;
-            recoveredAbandoned = abandoned === 1;
-            if (recoveredAbandoned) failures += 1;
-          }
+              recoveredAbandoned = abandoned === 1;
+              if (recoveredAbandoned) failures += 1;
+            }
 
-          const runId = randomUUID();
-          const fence = Number(row.fence) + 1;
-          const attempt = failures + 1;
-          await tx.$executeRaw`
+            const runId = randomUUID();
+            const fence = Number(row.fence) + 1;
+            const attempt = failures + 1;
+            await tx.$executeRaw`
             INSERT INTO "JobRun" ("id", "jobName", "fence", "workerId", "attempt", "status", "startedAt")
             VALUES (${runId}::uuid, ${name}, ${fence}::int, ${workerId}::uuid, ${attempt}::int,
                     'running', now())`;
-          const abandonedFields = recoveredAbandoned
-            ? Prisma.sql`, "lastStatus" = 'abandoned', "lastFinishedAt" = now(),
+            const abandonedFields = recoveredAbandoned
+              ? Prisma.sql`, "lastStatus" = 'abandoned', "lastFinishedAt" = now(),
                 "lastFailedAt" = now(), "lastErrorCode" = 'LEASE_EXPIRED',
                 "consecutiveFailures" = ${failures}::int`
-            : Prisma.empty;
-          await tx.$executeRaw`
+              : Prisma.empty;
+            await tx.$executeRaw`
             UPDATE "JobSchedule"
             SET "fence" = ${fence}::int, "leaseOwner" = ${workerId}::uuid,
                 "leaseExpiresAt" = now() + ${ms(leaseMs)}::int * interval '1 millisecond',
                 "currentRunId" = ${runId}::uuid, "lastStartedAt" = now() ${abandonedFields}
             WHERE "name" = ${name}`;
-          return { kind: 'claimed', runId, fence, attempt, recoveredAbandoned };
-        }, TRANSACTION_OPTIONS),
+            return { kind: 'claimed', runId, fence, attempt, recoveredAbandoned };
+          },
+          TRANSACTION_OPTIONS,
+        ),
       );
     },
 
     async heartbeat({ name, fence, workerId, leaseMs }) {
       // Fenced, and never revives an expired lease: once it has expired, another claim may
       // already be running the job, so the holder must stop rather than carry on.
-      const [, extended] = await db.$transaction([
-        boundStatements(db),
-        db.$executeRaw`
+      // Interactive rather than a batch: transaction characteristics (the SET LOCAL timeouts)
+      // need one, and a batch can't carry them.
+      const extended = await runTransaction(
+        db,
+        (tx) => tx.$executeRaw`
           UPDATE "JobSchedule"
           SET "leaseExpiresAt" = statement_timestamp() + ${ms(leaseMs)}::int * interval '1 millisecond'
           WHERE "name" = ${name} AND "fence" = ${fence}::int AND "leaseOwner" = ${workerId}::uuid
             AND "leaseExpiresAt" > statement_timestamp()`,
-      ]);
+        TRANSACTION_OPTIONS,
+      );
       return extended === 1;
     },
 
@@ -313,10 +320,11 @@ export function createJobRepository(db: Database): JobStore {
                 "consecutiveFailures" = "consecutiveFailures" + 1, "lastErrorCode" = ${errorCode}`
             : Prisma.empty; // interrupted: neither a success nor a failure
       return withTransactionRetry(() =>
-        db.$transaction(async (tx): Promise<'recorded' | 'lease_lost'> => {
-          await boundStatements(tx);
-          // The fence check: a run whose lease was taken over writes nothing at all.
-          const released = await tx.$executeRaw`
+        runTransaction(
+          db,
+          async (tx): Promise<'recorded' | 'lease_lost'> => {
+            // The fence check: a run whose lease was taken over writes nothing at all.
+            const released = await tx.$executeRaw`
             UPDATE "JobSchedule"
             SET "leaseOwner" = NULL, "leaseExpiresAt" = NULL, "currentRunId" = NULL,
                 "lastFinishedAt" = now(), "lastStatus" = ${input.outcome},
@@ -324,27 +332,30 @@ export function createJobRepository(db: Database): JobStore {
                 ${outcomeFields}
             WHERE "name" = ${input.name} AND "fence" = ${input.fence}::int
               AND "currentRunId" = ${input.runId}::uuid`;
-          if (released !== 1) return 'lease_lost';
-          const recorded = await tx.$executeRaw`
+            if (released !== 1) return 'lease_lost';
+            const recorded = await tx.$executeRaw`
             UPDATE "JobRun"
             SET "status" = ${input.outcome}, "finishedAt" = now(),
                 "durationMs" = ${ms(input.durationMs)}::int, "summary" = ${summary}::jsonb,
                 "errorCode" = ${errorCode}
             WHERE "id" = ${input.runId}::uuid AND "status" = 'running'`;
-          // The schedule still pointed at this run, so it must be running; anything else is a
-          // broken invariant: roll back rather than leave the two tables disagreeing.
-          if (recorded !== 1) throw new Error('Job run state conflict');
-          return 'recorded';
-        }, TRANSACTION_OPTIONS),
+            // The schedule still pointed at this run, so it must be running; anything else is a
+            // broken invariant: roll back rather than leave the two tables disagreeing.
+            if (recorded !== 1) throw new Error('Job run state conflict');
+            return 'recorded';
+          },
+          TRANSACTION_OPTIONS,
+        ),
       );
     },
 
     prune({ retentionDays, batchSize }) {
-      return db.$transaction(async (tx) => {
-        await boundStatements(tx);
-        // Finished runs only, and never a schedule's current run (its foreign key would
-        // refuse the delete anyway). SKIP LOCKED: a run being finished right now is skipped.
-        return tx.$executeRaw`
+      return runTransaction(
+        db,
+        (tx) => {
+          // Finished runs only, and never a schedule's current run (its foreign key would
+          // refuse the delete anyway). SKIP LOCKED: a run being finished right now is skipped.
+          return tx.$executeRaw`
           DELETE FROM "JobRun" WHERE "id" IN (
             SELECT r."id" FROM "JobRun" r
             WHERE r."status" <> 'running'
@@ -353,7 +364,9 @@ export function createJobRepository(db: Database): JobStore {
             ORDER BY r."finishedAt"
             LIMIT ${batchSize}::int
             FOR UPDATE OF r SKIP LOCKED)`;
-      }, TRANSACTION_OPTIONS);
+        },
+        TRANSACTION_OPTIONS,
+      );
     },
 
     async recentRunCounts(names) {

@@ -1,4 +1,4 @@
-import type { Database, Role, TransactionClient } from '@pulsedesk/db';
+import { runTransaction, type Database, type Role, type TransactionClient } from '@pulsedesk/db';
 import { withTransactionRetry } from '../../lib/transactions.ts';
 import type { StoredEvent } from '../tickets/ticket-event-data.ts';
 
@@ -155,7 +155,7 @@ export function createMembersRepository(db: Database) {
   ): Promise<T> {
     const ordered = [...targets].sort((a, b) => (a.userId < b.userId ? -1 : 1));
     return withTransactionRetry(() =>
-      db.$transaction(async (tx) => {
+      runTransaction(db, async (tx) => {
         for (const target of ordered) {
           if (target.mode === 'update') {
             await tx.$queryRaw`

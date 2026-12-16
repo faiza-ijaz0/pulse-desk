@@ -14,6 +14,7 @@ describe('createPrismaClient (no database)', () => {
 
   it('refuses $extends, which would yield an unrouted copy', () => {
     for (const db of [inert, active]) {
+      // eslint-disable-next-line no-restricted-syntax -- proving the client refuses it
       expect(() => db.$extends({})).toThrow(/cannot be extended/);
     }
   });

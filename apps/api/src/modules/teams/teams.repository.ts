@@ -1,4 +1,10 @@
-import { prismaErrorCode, type Database, type Prisma, type TransactionClient } from '@pulsedesk/db';
+import {
+  prismaErrorCode,
+  runTransaction,
+  type Database,
+  type Prisma,
+  type TransactionClient,
+} from '@pulsedesk/db';
 import { withTransactionRetry } from '../../lib/transactions.ts';
 import type { StoredEvent } from '../tickets/ticket-event-data.ts';
 
@@ -185,7 +191,7 @@ export function createTeamsRepository(db: Database) {
     ): Promise<T> {
       try {
         return await withTransactionRetry(() =>
-          db.$transaction(async (tx) => {
+          runTransaction(db, async (tx) => {
             await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`teams:${organizationId}`}, 0))`;
             return fn(scopedTo(tx, organizationId, audit));
           }),

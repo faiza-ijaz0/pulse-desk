@@ -1,4 +1,10 @@
-import { Prisma, type Database, type Role, type TicketPriority } from '@pulsedesk/db';
+import {
+  Prisma,
+  runTransaction,
+  type Database,
+  type Role,
+  type TicketPriority,
+} from '@pulsedesk/db';
 import { DEFAULT_SLA_POLICY_NAME, DEFAULT_SLA_TARGETS } from '@pulsedesk/shared';
 import { withTransactionRetry } from '../../lib/transactions.ts';
 
@@ -69,7 +75,7 @@ export function createAuthRepository(db: Database) {
      * do.
      */
     createAccount(input: NewAccount) {
-      return db.$transaction(async (tx) => {
+      return runTransaction(db, async (tx) => {
         const user = await tx.user.create({ data: input.user, select: sessionUserSelect });
         const organization = await tx.organization.create({ data: input.organization });
         await tx.membership.create({
@@ -119,7 +125,7 @@ export function createAuthRepository(db: Database) {
      */
     createSessionIfPasswordUnchanged(input: NewSession, verifiedHash: string): Promise<boolean> {
       return withTransactionRetry(() =>
-        db.$transaction(async (tx) => {
+        runTransaction(db, async (tx) => {
           const rows = await tx.$queryRaw<{ passwordHash: string }[]>`
             SELECT "passwordHash" FROM "User" WHERE "id" = ${input.userId}::uuid FOR SHARE`;
           if (rows[0]?.passwordHash !== verifiedHash) return false;
@@ -185,7 +191,7 @@ export function createAuthRepository(db: Database) {
      * waits and then sees, and ends, the replacement too. Never both locks the other way.
      */
     rotateSession(oldSessionId: string, replacement: NewSession, now: Date) {
-      return db.$transaction(async (tx) => {
+      return runTransaction(db, async (tx) => {
         await tx.$queryRaw`SELECT 1 FROM "User" WHERE "id" = ${replacement.userId}::uuid FOR KEY SHARE`;
         const revoked = await tx.session.updateMany({
           where: { id: oldSessionId, revokedAt: null },

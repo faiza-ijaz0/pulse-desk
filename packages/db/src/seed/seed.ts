@@ -1,5 +1,5 @@
 import { DEFAULT_SLA_POLICY_NAME, DEFAULT_SLA_TARGETS } from '@pulsedesk/shared';
-import type { Database, TransactionClient } from '../client.ts';
+import { runTransaction, type Database, type TransactionClient } from '../client.ts';
 import type { TicketPriority } from '../generated/prisma/enums.ts';
 import { SEED_ORGANIZATIONS, SEED_USERS, type SeedOrganization } from './data.ts';
 
@@ -23,7 +23,8 @@ export async function seedDatabase(
 ): Promise<SeedSummary> {
   const now = options.now ?? new Date();
 
-  return db.$transaction(
+  return runTransaction(
+    db,
     async (tx) => {
       // The SLA pause gate (M9) decides whether seeded PENDING tickets carry a pause start.
       // Lock order as for the gate's activation: the Ticket table first, then the gate row, so

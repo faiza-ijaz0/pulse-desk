@@ -1,4 +1,4 @@
-import type { Database, Prisma } from '@pulsedesk/db';
+import { runTransaction, type Database, type Prisma } from '@pulsedesk/db';
 import { withTransactionRetry } from '../../lib/transactions.ts';
 
 const organizationSelect = {
@@ -41,7 +41,7 @@ export function createOrganizationsRepository(db: Database) {
      * longer exists (deleted since the request's tenant check).
      */
     update(organizationId: string, changes: OrganizationChanges, audit: AuditEntry) {
-      return db.$transaction(async (tx) => {
+      return runTransaction(db, async (tx) => {
         // Lock the row first, so concurrent updates apply in turn and each audit entry's
         // "from" is the value the previous update left. A deletion that holds the row makes
         // this wait; once it commits, no row comes back.
@@ -137,7 +137,8 @@ export function deleteOrganization(
 ): Promise<DeleteOutcome> {
   const { organizationId } = input;
   return withTransactionRetry(() =>
-    db.$transaction(
+    runTransaction(
+      db,
       async (tx): Promise<DeleteOutcome> => {
         await tx.$queryRaw`SELECT 1 FROM "Membership" WHERE "organizationId" = ${organizationId}::uuid ORDER BY "userId" FOR UPDATE`;
         await tx.$queryRaw`SELECT 1 FROM "Team" WHERE "organizationId" = ${organizationId}::uuid ORDER BY "id" FOR UPDATE`;

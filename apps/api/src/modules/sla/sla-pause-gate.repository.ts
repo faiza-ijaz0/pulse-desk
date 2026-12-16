@@ -1,4 +1,4 @@
-import { Prisma, type Database, type TransactionClient } from '@pulsedesk/db';
+import { Prisma, runTransaction, type Database, type TransactionClient } from '@pulsedesk/db';
 import type { SlaPauseChanges } from '@pulsedesk/shared';
 import { utcTimestamp as utc } from '../../lib/sql-time.ts';
 import { pausedMsOf } from '../tickets/tickets.repository.ts';
@@ -61,13 +61,12 @@ export type GateRecord = {
   deactivatedAt: string | null;
 };
 
-function milliseconds(name: string, value: number): string {
-  // SET can't take a bind parameter, so the value is written into the statement: only ever a
-  // positive integer from configuration, never request data.
+/** Checked when the repository is made, so a bad configuration fails at startup. */
+function milliseconds(name: string, value: number): number {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new RangeError(`${name} must be a positive integer of milliseconds`);
   }
-  return `${value}ms`;
+  return value;
 }
 
 /** A timestamp(3) column (UTC, no zone) as ISO-8601 text with a Z, to the millisecond. */
@@ -106,12 +105,19 @@ export function createSlaPauseGateRepository(
   db: Database,
   options: GateLockOptions = DEFAULT_GATE_LOCK_OPTIONS,
 ) {
-  const lockTimeout = milliseconds('lockTimeoutMs', options.lockTimeoutMs);
-  const statementTimeout = milliseconds('statementTimeoutMs', options.statementTimeoutMs);
-  const idleTimeout = milliseconds(
+  const lockTimeoutMs = milliseconds('lockTimeoutMs', options.lockTimeoutMs);
+  const statementTimeoutMs = milliseconds('statementTimeoutMs', options.statementTimeoutMs);
+  const idleInTransactionSessionTimeoutMs = milliseconds(
     'idleInTransactionTimeoutMs',
     options.idleInTransactionTimeoutMs,
   );
+  // runTransaction applies these as SET LOCAL right after Prisma's BEGIN (READ COMMITTED),
+  // before the context statement and the callback; maxWait bounds the wait for a connection.
+  const gateTransaction = {
+    isolationLevel: 'ReadCommitted',
+    maxWait: lockTimeoutMs,
+    timeout: options.transactionTimeoutMs,
+  } as const;
 
   return {
     /**
@@ -122,13 +128,9 @@ export function createSlaPauseGateRepository(
      * failure, from a lock timeout to an error in `fn`, rolls everything back.
      */
     withGateLock<T>(fn: (scope: GateScope) => Promise<T>): Promise<T> {
-      return db.$transaction(
+      return runTransaction(
+        db,
         async (tx) => {
-          await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${lockTimeout}'`);
-          await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = '${statementTimeout}'`);
-          await tx.$executeRawUnsafe(
-            `SET LOCAL idle_in_transaction_session_timeout = '${idleTimeout}'`,
-          );
           await tx.$executeRaw`LOCK TABLE "Ticket" IN EXCLUSIVE MODE`;
           let gateLocked = false;
 
@@ -215,9 +217,10 @@ export function createSlaPauseGateRepository(
           });
         },
         {
-          isolationLevel: 'ReadCommitted',
-          maxWait: options.lockTimeoutMs,
-          timeout: options.transactionTimeoutMs,
+          ...gateTransaction,
+          lockTimeoutMs,
+          statementTimeoutMs,
+          idleInTransactionSessionTimeoutMs,
         },
       );
     },
@@ -233,9 +236,9 @@ export function createSlaPauseGateRepository(
      * settle whether an action whose COMMIT reply was lost did commit.
      */
     readGateRecord(): Promise<GateRecord | null> {
-      return db.$transaction(
+      return runTransaction(
+        db,
         async (tx) => {
-          await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = '${statementTimeout}'`);
           const rows = await tx.$queryRaw<GateRecord[]>`
             SELECT "state"::text AS "state", "contractVersion",
                    ${isoText('activatedAt')} AS "activatedAt",
@@ -243,11 +246,7 @@ export function createSlaPauseGateRepository(
             FROM "SlaPauseGate" WHERE "id" = 1`;
           return rows[0] ?? null;
         },
-        {
-          isolationLevel: 'ReadCommitted',
-          maxWait: options.lockTimeoutMs,
-          timeout: options.transactionTimeoutMs,
-        },
+        { ...gateTransaction, statementTimeoutMs },
       );
     },
   };

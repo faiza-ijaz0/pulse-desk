@@ -1,4 +1,4 @@
-import { Prisma, type Database, type TicketStatus } from '@pulsedesk/db';
+import { Prisma, runTransaction, type Database, type TicketStatus } from '@pulsedesk/db';
 import { utcTimestamp } from '../../lib/sql-time.ts';
 import { withTransactionRetry } from '../../lib/transactions.ts';
 
@@ -79,7 +79,7 @@ export function createAutoCloseRepository(db: Database) {
     ): Promise<T | null> {
       const { id, organizationId } = candidate;
       return withTransactionRetry(() =>
-        db.$transaction(async (tx) => {
+        runTransaction(db, async (tx) => {
           const locked = await tx.$queryRaw<{ id: string }[]>`
             SELECT "id" FROM "Ticket"
             WHERE "organizationId" = ${organizationId}::uuid AND "id" = ${id}::uuid

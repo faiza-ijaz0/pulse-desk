@@ -1,4 +1,4 @@
-import { prismaErrorCode, type Database, type TicketPriority } from '@pulsedesk/db';
+import { prismaErrorCode, runTransaction, type Database, type TicketPriority } from '@pulsedesk/db';
 import { DEFAULT_SLA_POLICY_NAME, TICKET_PRIORITIES, type SlaTargetInput } from '@pulsedesk/shared';
 import { ConflictError } from '../../http/errors.ts';
 import { withTransactionRetry } from '../../lib/transactions.ts';
@@ -71,7 +71,7 @@ export function createSlaPoliciesRepository(db: Database) {
     ): Promise<SlaPolicyRow> {
       try {
         return await withTransactionRetry(() =>
-          db.$transaction(async (tx) => {
+          runTransaction(db, async (tx) => {
             await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`sla-policy:${organizationId}`}, 0))`;
             const auditData = {
               organizationId,

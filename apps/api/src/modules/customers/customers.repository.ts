@@ -1,4 +1,4 @@
-import { prismaErrorCode, type Database } from '@pulsedesk/db';
+import { prismaErrorCode, runTransaction, type Database } from '@pulsedesk/db';
 import { ACTIVE_TICKET_STATUSES, type CustomerCursor } from '@pulsedesk/shared';
 import { literalContains } from '../../lib/like.ts';
 
@@ -90,7 +90,7 @@ export function createCustomersRepository(db: Database) {
       audit: AuditEntry,
     ): Promise<CustomerRow | null> {
       try {
-        return await db.$transaction(async (tx) => {
+        return await runTransaction(db, async (tx) => {
           // Lock the row first, so concurrent edits apply in turn and each audit entry's
           // "from" is the value the previous edit left.
           await tx.$queryRaw`

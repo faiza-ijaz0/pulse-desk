@@ -1,4 +1,4 @@
-import { Prisma, type Database, type Role, type TicketStatus } from '@pulsedesk/db';
+import { Prisma, runTransaction, type Database, type Role, type TicketStatus } from '@pulsedesk/db';
 import type { TicketPriority } from '@pulsedesk/shared';
 import { utcTimestamp as utc } from '../../lib/sql-time.ts';
 
@@ -119,10 +119,9 @@ export function createAnalyticsRepository(db: Database) {
         FROM d
         GROUP BY ROLLUP (b)`;
 
-      return db.$transaction(
+      return runTransaction(
+        db,
         async (tx) => {
-          await tx.$executeRaw`SET TRANSACTION READ ONLY`;
-
           // 1. Tickets created per bucket (index: organizationId, createdAt).
           const created = await tx.$queryRaw<CountRow[]>`
             SELECT ${bucketOf(Prisma.sql`t."createdAt"`)}::int AS "bucket", count(*)::int AS "created"
@@ -274,7 +273,9 @@ export function createAnalyticsRepository(db: Database) {
             members,
           };
         },
-        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+        // READ ONLY is a characteristic: runTransaction sets it right after Prisma's BEGIN with
+        // the isolation level, before the context statement and the first query.
+        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, readOnly: true },
       );
     },
   };

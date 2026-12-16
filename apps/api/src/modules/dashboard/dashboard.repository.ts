@@ -1,5 +1,6 @@
 import {
   Prisma,
+  runTransaction,
   type Database,
   type Role,
   type TicketPriority,
@@ -169,10 +170,9 @@ function classifiedActiveTickets(filter: DashboardFilter, now: Date): Prisma.Sql
 export function createDashboardRepository(db: Database) {
   return {
     snapshot(filter: DashboardFilter, now: Date, windowStart: Date): Promise<DashboardSnapshot> {
-      return db.$transaction(
+      return runTransaction(
+        db,
         async (tx) => {
-          await tx.$executeRaw`SET TRANSACTION READ ONLY`;
-
           const statusGroups = await tx.ticket.groupBy({
             by: ['status'],
             where: {
@@ -272,7 +272,9 @@ export function createDashboardRepository(db: Database) {
             members,
           };
         },
-        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+        // READ ONLY is a characteristic: runTransaction sets it right after Prisma's BEGIN with
+        // the isolation level, before the context statement and the first query.
+        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, readOnly: true },
       );
     },
   };

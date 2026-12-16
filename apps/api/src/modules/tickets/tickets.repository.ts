@@ -1,12 +1,13 @@
-import type {
-  Database,
-  MessageAuthorType,
-  MessageVisibility,
-  Prisma,
-  TicketChannel,
-  TicketPriority,
-  TicketStatus,
-  TransactionClient,
+import {
+  runTransaction,
+  type Database,
+  type MessageAuthorType,
+  type MessageVisibility,
+  type Prisma,
+  type TicketChannel,
+  type TicketPriority,
+  type TicketStatus,
+  type TransactionClient,
 } from '@pulsedesk/db';
 import type { TicketCursor, TicketSort } from '@pulsedesk/shared';
 import { literalContains } from '../../lib/like.ts';
@@ -419,7 +420,7 @@ export function createTicketsRepository(db: Database) {
       // READ COMMITTED, pinned rather than assumed: the SLA pause gate is read in a statement
       // after the row lock and must see what committed before it (see slaPauseGate).
       return withTransactionRetry(() =>
-        db.$transaction((tx) => fn(writeScope(tx, organizationId)), {
+        runTransaction(db, (tx) => fn(writeScope(tx, organizationId)), {
           isolationLevel: 'ReadCommitted',
         }),
       );

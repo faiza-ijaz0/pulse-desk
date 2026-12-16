@@ -1,4 +1,4 @@
-import type { Database, Prisma, TransactionClient } from '@pulsedesk/db';
+import { runTransaction, type Database, type Prisma, type TransactionClient } from '@pulsedesk/db';
 import { utcTimestamp } from '../../lib/sql-time.ts';
 import { withTransactionRetry } from '../../lib/transactions.ts';
 import type { SessionRow } from './session-view.ts';
@@ -108,7 +108,7 @@ export function createAccountRepository(db: Database) {
       window: ActiveWindow,
     ): Promise<RevokeOutcome> {
       return withTransactionRetry(() =>
-        db.$transaction(async (tx): Promise<RevokeOutcome> => {
+        runTransaction(db, async (tx): Promise<RevokeOutcome> => {
           await lockUser(tx, userId);
           if (!(await actingSessionIsActive(tx, userId, actingSessionId, window))) {
             return 'acting_ended';
@@ -139,7 +139,7 @@ export function createAccountRepository(db: Database) {
       window: ActiveWindow,
     ): Promise<number | null> {
       return withTransactionRetry(() =>
-        db.$transaction(async (tx) => {
+        runTransaction(db, async (tx) => {
           await lockUser(tx, userId);
           if (!(await actingSessionIsActive(tx, userId, actingSessionId, window))) return null;
           const revoked = await tx.session.updateMany({
@@ -177,7 +177,7 @@ export function createAccountRepository(db: Database) {
     changePassword(input: PasswordChange): Promise<PasswordChangeOutcome> {
       const { userId, actingSessionId, window } = input;
       return withTransactionRetry(() =>
-        db.$transaction(async (tx): Promise<PasswordChangeOutcome> => {
+        runTransaction(db, async (tx): Promise<PasswordChangeOutcome> => {
           await lockUser(tx, userId);
           if (!(await actingSessionIsActive(tx, userId, actingSessionId, window))) {
             return 'acting_ended';
