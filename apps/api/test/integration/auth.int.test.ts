@@ -138,8 +138,8 @@ describe('POST /api/v1/auth/register', () => {
 
     const error: unknown = await createAuthRepository(db)
       .createAccount({
-        user: { name: 'Rolled Back', email, passwordHash: 'not-a-real-hash' },
-        organization: { name: 'Rolled Back Co', slug },
+        user: { id: randomUUID(), name: 'Rolled Back', email, passwordHash: 'not-a-real-hash' },
+        organization: { id: randomUUID(), name: 'Rolled Back Co', slug },
         session: {
           tokenHash: taken.tokenHash,
           expiresAt: new Date(Date.now() + 60_000),

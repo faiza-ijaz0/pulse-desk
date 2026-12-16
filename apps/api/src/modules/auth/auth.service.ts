@@ -1,4 +1,5 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { dbContext, runWithDbContext } from '@pulsedesk/db';
 import type {
   AuthSession,
   LoginRequest,
@@ -72,11 +73,15 @@ export function createAuthService({ repository, clock, logger, config }: AuthSer
   const absoluteTimeoutMs = config.absoluteTimeoutDays * DAY;
   const tokenHashOf = (token: string) => hashSessionToken(config.sessionSecret, token);
 
+  /** The user's organizations, read in their own user context. */
   async function buildSession(
     user: SessionUser,
     activeOrganizationId: string | null,
   ): Promise<AuthSession> {
-    const organizations = (await repository.listMemberships(user.id)).map(toMembership);
+    const memberships = await runWithDbContext(dbContext.user(user.id), () =>
+      repository.listMemberships(user.id),
+    );
+    const organizations = memberships.map(toMembership);
     return {
       user,
       activeOrganization: organizations.find((o) => o.id === activeOrganizationId) ?? null,
@@ -94,20 +99,30 @@ export function createAuthService({ repository, clock, logger, config }: AuthSer
       const now = clock.now();
       const token = generateSessionToken();
       const expiresAt = new Date(now.getTime() + absoluteTimeoutMs);
+      // App-generated IDs (Phase 3 decision D2): the new account is created in the new
+      // organization's own tenant context, for the new user, and nothing else's.
+      const userId = randomUUID();
+      const organizationId = randomUUID();
 
       for (let attempt = 1; ; attempt++) {
         try {
-          const account = await repository.createAccount({
-            user: { name: input.name, email: input.email, passwordHash },
-            organization: { name: input.organizationName, slug: slugify(input.organizationName) },
-            session: {
-              tokenHash: tokenHashOf(token),
-              expiresAt,
-              ipAddress: meta.ipAddress,
-              userAgent: meta.userAgent,
-            },
-            audit: { ipAddress: meta.ipAddress, requestId: meta.requestId },
-          });
+          const account = await runWithDbContext(dbContext.tenant(organizationId, userId), () =>
+            repository.createAccount({
+              user: { id: userId, name: input.name, email: input.email, passwordHash },
+              organization: {
+                id: organizationId,
+                name: input.organizationName,
+                slug: slugify(input.organizationName),
+              },
+              session: {
+                tokenHash: tokenHashOf(token),
+                expiresAt,
+                ipAddress: meta.ipAddress,
+                userAgent: meta.userAgent,
+              },
+              audit: { ipAddress: meta.ipAddress, requestId: meta.requestId },
+            }),
+          );
           logger.info(
             { userId: account.user.id, organizationId: account.organizationId },
             'Account registered',
@@ -161,22 +176,26 @@ export function createAuthService({ repository, clock, logger, config }: AuthSer
         await repository.revokeSessionByTokenHash(tokenHashOf(previousToken), clock.now());
       }
 
-      const memberships = await repository.listMemberships(user.id);
-      const activeOrganizationId = memberships[0]?.organization.id ?? null;
+      // Authenticated by password: the rest runs in this user's context. The request itself
+      // carries none (an existing cookie's user is not who is signing in).
       const now = clock.now();
       const token = generateSessionToken();
       const expiresAt = new Date(now.getTime() + absoluteTimeoutMs);
-      const created = await repository.createSessionIfPasswordUnchanged(
-        {
-          tokenHash: tokenHashOf(token),
-          userId: user.id,
-          activeOrganizationId,
-          expiresAt,
-          ipAddress: meta.ipAddress,
-          userAgent: meta.userAgent,
-        },
-        verifiedHash,
-      );
+      const { memberships, created } = await runWithDbContext(dbContext.user(user.id), async () => {
+        const memberships = await repository.listMemberships(user.id);
+        const created = await repository.createSessionIfPasswordUnchanged(
+          {
+            tokenHash: tokenHashOf(token),
+            userId: user.id,
+            activeOrganizationId: memberships[0]?.organization.id ?? null,
+            expiresAt,
+            ipAddress: meta.ipAddress,
+            userAgent: meta.userAgent,
+          },
+          verifiedHash,
+        );
+        return { memberships, created };
+      });
       // The password changed between verification and now (or a concurrent rehash lost the
       // race): the password just checked is no longer this account's, so the sign-in fails.
       if (!created) throw new InvalidCredentialsError();
@@ -206,14 +225,16 @@ export function createAuthService({ repository, clock, logger, config }: AuthSer
       const now = clock.now();
       const token = generateSessionToken();
       const expiresAt = new Date(now.getTime() + absoluteTimeoutMs);
-      await repository.createSession({
-        tokenHash: tokenHashOf(token),
-        userId: user.id,
-        activeOrganizationId: organizationId,
-        expiresAt,
-        ipAddress: meta.ipAddress,
-        userAgent: meta.userAgent,
-      });
+      await runWithDbContext(dbContext.user(user.id), () =>
+        repository.createSession({
+          tokenHash: tokenHashOf(token),
+          userId: user.id,
+          activeOrganizationId: organizationId,
+          expiresAt,
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+        }),
+      );
       return { token, expiresAt, session: await buildSession(user, organizationId) };
     },
 

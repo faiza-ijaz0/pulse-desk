@@ -1,3 +1,4 @@
+import { dbContext, runWithDbContext } from '@pulsedesk/db';
 import {
   INVITATION_TTL_DAYS,
   canManageRole,
@@ -47,6 +48,14 @@ export function createInvitationsService({
   sessionSecret: string;
 }) {
   const hashOf = (token: string) => hashInvitationToken(sessionSecret, token);
+  /**
+   * The token steps find an invitation by its token's hash, across organizations, and act on
+   * that invitation's own organization: the allowlisted system operation
+   * `invitation-by-token`, entered from no context (preview, sign-up) or from the signed-in
+   * user's (accept). The context ends before the session steps that follow.
+   */
+  const asTokenHolder = <T>(fn: () => Promise<T>) =>
+    runWithDbContext(dbContext.system('invitation-by-token'), fn);
 
   function toDto(row: InvitationRow, now: Date): Invitation {
     return {
@@ -113,7 +122,7 @@ export function createInvitationsService({
     },
 
     async preview(token: string): Promise<InvitationPreview> {
-      const invitation = await repository.findByTokenHash(hashOf(token));
+      const invitation = await asTokenHolder(() => repository.findByTokenHash(hashOf(token)));
       const problem = invitationProblem(invitation, clock.now());
       if (problem !== null || !invitation) throw new InvitationInvalidError(problem ?? 'unknown');
       return {
@@ -134,20 +143,23 @@ export function createInvitationsService({
       token: string,
       meta: RequestMeta,
     ): Promise<IssuedSession> {
-      const outcome = await repository.acceptAsUser(hashOf(token), authContext.user, clock.now(), {
-        ipAddress: meta.ipAddress,
-        requestId: meta.requestId,
+      const outcome = await asTokenHolder(async () => {
+        const result = await repository.acceptAsUser(hashOf(token), authContext.user, clock.now(), {
+          ipAddress: meta.ipAddress,
+          requestId: meta.requestId,
+        });
+        if (result.kind === 'email_mismatch') {
+          await repository.recordRefusal(
+            result.organizationId,
+            result.invitationId,
+            authContext.user.id,
+            'email_mismatch',
+            { ipAddress: meta.ipAddress, requestId: meta.requestId },
+          );
+        }
+        return result;
       });
-      if (outcome.kind === 'email_mismatch') {
-        await repository.recordRefusal(
-          outcome.organizationId,
-          outcome.invitationId,
-          authContext.user.id,
-          'email_mismatch',
-          { ipAddress: meta.ipAddress, requestId: meta.requestId },
-        );
-        throw new InvitationEmailMismatchError();
-      }
+      if (outcome.kind === 'email_mismatch') throw new InvitationEmailMismatchError();
       logger.info(
         { userId: authContext.user.id, organizationId: outcome.organizationId },
         'Invitation accepted',
@@ -161,7 +173,7 @@ export function createInvitationsService({
       meta: RequestMeta,
     ): Promise<IssuedSession> {
       const tokenHash = hashOf(input.token);
-      const invitation = await repository.findByTokenHash(tokenHash);
+      const invitation = await asTokenHolder(() => repository.findByTokenHash(tokenHash));
       const problem = invitationProblem(invitation, clock.now());
       if (problem !== null || !invitation) throw new InvitationInvalidError(problem ?? 'unknown');
       if (input.password.trim().toLowerCase() === invitation.email) {
@@ -172,11 +184,11 @@ export function createInvitationsService({
 
       // Hashing is slow, so it happens before the transaction, which re-checks everything.
       const passwordHash = await hashPassword(input.password);
-      const { user, organizationId } = await repository.registerAndAccept(
-        tokenHash,
-        { name: input.name, passwordHash },
-        clock.now(),
-        { ipAddress: meta.ipAddress, requestId: meta.requestId },
+      const { user, organizationId } = await asTokenHolder(() =>
+        repository.registerAndAccept(tokenHash, { name: input.name, passwordHash }, clock.now(), {
+          ipAddress: meta.ipAddress,
+          requestId: meta.requestId,
+        }),
       );
       logger.info({ userId: user.id, organizationId }, 'Account registered from invitation');
       // A separate step: if it failed, the account exists and its owner simply signs in.
