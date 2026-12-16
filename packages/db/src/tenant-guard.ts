@@ -86,21 +86,44 @@ function dataHasOrganization(data: unknown): boolean {
   return isRecord(data) && typeof data.organizationId === 'string';
 }
 
+/** A detected unscoped query: names only, never argument values. */
+export type TenantScopeViolation = { model: string; operation: string; reason: string };
+
+/**
+ * `enforce`: throw (development and tests). `log`: report and run the query unchanged.
+ * `off`: no check (production's default).
+ */
+export type TenantGuardMode = 'enforce' | 'log' | 'off';
+
+/** The guard's detection: why the query is unscoped, or null. Independent of the mode. */
+export function tenantScopeViolation(
+  model: string | undefined,
+  operation: string,
+  args: unknown,
+): TenantScopeViolation | null {
+  if (model === undefined || !TENANT_SCOPED_MODELS.has(model)) return null;
+  const input = isRecord(args) ? args : {};
+  const violation = (reason: string) => ({ model, operation, reason });
+
+  if (WHERE_OPERATIONS.has(operation) && !whereHasOrganization(input.where)) {
+    return violation('is missing organizationId in `where`');
+  }
+  if (CREATE_OPERATIONS.has(operation) && !dataHasOrganization(input.data)) {
+    return violation('is missing organizationId in `data`');
+  }
+  if (operation === 'upsert' && !dataHasOrganization(input.create)) {
+    return violation('is missing organizationId in `create`');
+  }
+  return null;
+}
+
 export function assertTenantScoped(
   model: string | undefined,
   operation: string,
   args: unknown,
 ): void {
-  if (model === undefined || !TENANT_SCOPED_MODELS.has(model)) return;
-  const input = isRecord(args) ? args : {};
-
-  if (WHERE_OPERATIONS.has(operation) && !whereHasOrganization(input.where)) {
-    throw new TenantScopeViolationError(model, operation, 'is missing organizationId in `where`');
-  }
-  if (CREATE_OPERATIONS.has(operation) && !dataHasOrganization(input.data)) {
-    throw new TenantScopeViolationError(model, operation, 'is missing organizationId in `data`');
-  }
-  if (operation === 'upsert' && !dataHasOrganization(input.create)) {
-    throw new TenantScopeViolationError(model, operation, 'is missing organizationId in `create`');
+  const violation = tenantScopeViolation(model, operation, args);
+  if (violation !== null) {
+    throw new TenantScopeViolationError(violation.model, violation.operation, violation.reason);
   }
 }
