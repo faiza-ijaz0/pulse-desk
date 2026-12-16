@@ -1,4 +1,4 @@
-import type { Database, TicketStatus } from '@pulsedesk/db';
+import type { TicketStatus } from '@pulsedesk/db';
 import {
   organizationSchema,
   problemDetailsSchema,
@@ -11,13 +11,16 @@ import { createAutoCloseRepository } from '../../src/modules/auto-close/auto-clo
 import { createAutoCloseService } from '../../src/modules/auto-close/auto-close.service.ts';
 import {
   addMember,
+  type AppDatabase,
+  type Browser,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  type FixtureDatabase,
+  type RegisteredOwner,
   registerOwner,
   signIn,
-  type Browser,
-  type RegisteredOwner,
 } from './helpers.ts';
 
 // Automatic closure against real PostgreSQL: the candidate SQL and its index predicate, each
@@ -34,7 +37,8 @@ const silent = createLogger({ level: 'silent', version: 'test' });
 
 type Org = RegisteredOwner & { customerId: string };
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let app: ReturnType<typeof buildIntegrationApp>['app'];
 let orgA: Org;
 let orgB: Org;
@@ -49,7 +53,7 @@ function nextWindow(): (minutes: number) => Date {
 
 function sweeper(now: Date, options: { batchSize?: number; maxBatches?: number } = {}) {
   return createAutoCloseService({
-    repository: createAutoCloseRepository(db),
+    repository: createAutoCloseRepository(appDb),
     clock: { now: () => now },
     logger: silent,
     batchSize: options.batchSize ?? 100,
@@ -103,8 +107,9 @@ function closeEvents(org: Org, ticketId: string) {
 }
 
 beforeAll(async () => {
-  db = createTestDb();
-  app = buildIntegrationApp(db).app;
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  app = buildIntegrationApp(appDb).app;
   orgA = await withCustomer(await registerOwner(app, 'auto-close-a'));
   orgB = await withCustomer(await registerOwner(app, 'auto-close-b'));
   const agent = await addMember(db, orgA.organizationId, 'AGENT', 'auto-close-a-agent');
@@ -114,6 +119,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 describe('auto-close sweep', () => {
@@ -382,9 +388,9 @@ describe('auto-close on database time', () => {
     expect((await stored(orgA, ticket.id)).status).toBe('SOLVED');
 
     await createAutoCloseService({
-      repository: createAutoCloseRepository(db),
+      repository: createAutoCloseRepository(appDb),
       clock: { now: () => lagging },
-      timeSource: createDatabaseTimeSource(db),
+      timeSource: createDatabaseTimeSource(appDb),
       logger: silent,
       batchSize: 100,
     }).sweep();

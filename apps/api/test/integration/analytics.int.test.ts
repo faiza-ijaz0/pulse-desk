@@ -1,5 +1,4 @@
 import type {
-  Database,
   MessageVisibility,
   TicketEventActorType,
   TicketPriority,
@@ -18,12 +17,16 @@ import { createAnalyticsRepository } from '../../src/modules/analytics/analytics
 import { createAnalyticsService } from '../../src/modules/analytics/analytics.service.ts';
 import {
   addMember,
+  type AppDatabase,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  inTenantOf,
+  type FixtureDatabase,
+  type RegisteredOwner,
   registerOwner,
   signIn,
-  type RegisteredOwner,
 } from './helpers.ts';
 import { WEB_ORIGIN } from '../helpers.ts';
 
@@ -42,7 +45,8 @@ const at = (ms: number) => new Date(NOW.getTime() + ms);
 const WEEK: AnalyticsQuery = { from: '2030-06-09', to: '2030-06-15', tz: 'UTC' };
 const DAY_START = (date: string) => new Date(`${date}T00:00:00.000Z`);
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let app: ReturnType<typeof buildIntegrationApp>['app'];
 let labelIndex = 0;
 
@@ -157,12 +161,14 @@ async function reportAt(
   userId = org.userId,
 ): Promise<AnalyticsReport> {
   const service = createAnalyticsService({
-    repository: createAnalyticsRepository(db),
+    repository: createAnalyticsRepository(appDb),
     clock: { now: () => NOW },
   });
-  const report = await service.report(
-    { organizationId: org.organizationId, userId, role, requestId: 'int-test' },
-    query,
+  const report = await inTenantOf({ organizationId: org.organizationId, userId }, () =>
+    service.report(
+      { organizationId: org.organizationId, userId, role, requestId: 'int-test' },
+      query,
+    ),
   );
   return analyticsReportResponseSchema.parse(report);
 }
@@ -174,13 +180,15 @@ const bucket = (report: AnalyticsReport, start: string) => {
 };
 
 beforeAll(() => {
-  db = createTestDb();
-  app = buildIntegrationApp(db).app;
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  app = buildIntegrationApp(appDb).app;
 });
 
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 describe('GET /api/v1/analytics: access and validation', () => {

@@ -1,4 +1,4 @@
-import type { Database, TicketStatus } from '@pulsedesk/db';
+import type { TicketStatus } from '@pulsedesk/db';
 import {
   problemDetailsSchema,
   ticketDetailResponseSchema,
@@ -14,16 +14,21 @@ import { createTicketsService } from '../../src/modules/tickets/tickets.service.
 import { WEB_ORIGIN, captureLogs } from '../helpers.ts';
 import {
   addMember,
+  type AppDatabase,
+  type Browser,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  inTenantOf,
+  type FixtureDatabase,
+  type RegisteredOwner,
   registerOwner,
   signIn,
-  type Browser,
-  type RegisteredOwner,
 } from './helpers.ts';
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let app: ReturnType<typeof buildIntegrationApp>['app'];
 
 type Desk = {
@@ -60,8 +65,9 @@ async function createDesk(label: string): Promise<Desk> {
 }
 
 beforeAll(async () => {
-  db = createTestDb();
-  app = buildIntegrationApp(db).app;
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  app = buildIntegrationApp(appDb).app;
   desk = await createDesk('writes-a');
   const owner = await registerOwner(app, 'writes-b');
   const agent = await addMember(db, owner.organizationId, 'AGENT', 'writes-b-agent');
@@ -77,6 +83,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 const problemOf = (body: unknown) => problemDetailsSchema.parse(body);
@@ -768,7 +775,7 @@ describe('authorization', () => {
 describe('atomicity', () => {
   /** The real service over a repository whose event writes fail inside the transaction. */
   function serviceWithFailingEvents() {
-    const repository = createTicketsRepository(db);
+    const repository = createTicketsRepository(appDb);
     const failing: typeof repository = {
       ...repository,
       write: (organizationId, fn) =>
@@ -798,7 +805,9 @@ describe('atomicity', () => {
     const { ticket } = await create(desk.owner.client);
     const service = serviceWithFailingEvents();
     await expect(
-      service.update(tenant(), ticket.number, { status: 'SOLVED', tagIds: [desk.tagIds.vip] }),
+      inTenantOf(desk.owner, () =>
+        service.update(tenant(), ticket.number, { status: 'SOLVED', tagIds: [desk.tagIds.vip] }),
+      ),
     ).rejects.toThrow('event write failed');
 
     const stored = await storedTicket(desk.owner.organizationId, ticket.number);
@@ -810,7 +819,9 @@ describe('atomicity', () => {
     const { ticket } = await create(desk.owner.client);
     const service = serviceWithFailingEvents();
     await expect(
-      service.addMessage(tenant(), ticket.number, { body: 'Lost reply', visibility: 'PUBLIC' }),
+      inTenantOf(desk.owner, () =>
+        service.addMessage(tenant(), ticket.number, { body: 'Lost reply', visibility: 'PUBLIC' }),
+      ),
     ).rejects.toThrow('event write failed');
 
     const stored = await storedTicket(desk.owner.organizationId, ticket.number);
@@ -824,14 +835,16 @@ describe('atomicity', () => {
     ).ticketSequence;
     const service = serviceWithFailingEvents();
     await expect(
-      service.create(tenant(), {
-        subject: 'Never stored',
-        customer: { email: 'rolled-back@example.com' },
-        message: 'Hello',
-        priority: 'NORMAL',
-        channel: 'WEB',
-        tagIds: [],
-      }),
+      inTenantOf(desk.owner, () =>
+        service.create(tenant(), {
+          subject: 'Never stored',
+          customer: { email: 'rolled-back@example.com' },
+          message: 'Hello',
+          priority: 'NORMAL',
+          channel: 'WEB',
+          tagIds: [],
+        }),
+      ),
     ).rejects.toThrow('event write failed');
 
     const org = await db.organization.findUniqueOrThrow({

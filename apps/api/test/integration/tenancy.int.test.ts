@@ -1,4 +1,3 @@
-import type { Database } from '@pulsedesk/db';
 import {
   authSessionSchema,
   memberListResponseSchema,
@@ -9,25 +8,31 @@ import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   addMember,
+  type AppDatabase,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  type FixtureDatabase,
+  type RegisteredOwner,
   registerOwner,
   signIn,
-  type RegisteredOwner,
 } from './helpers.ts';
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let app: ReturnType<typeof buildIntegrationApp>['app'];
 
 beforeAll(() => {
-  db = createTestDb();
-  app = buildIntegrationApp(db).app;
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  app = buildIntegrationApp(appDb).app;
 });
 
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 function problemCode(body: unknown) {

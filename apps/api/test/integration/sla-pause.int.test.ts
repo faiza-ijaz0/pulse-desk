@@ -5,11 +5,14 @@ import { createLogger } from '../../src/lib/logger.ts';
 import { createSlaSweepRepository } from '../../src/modules/sla/sla-sweep.repository.ts';
 import { createSlaSweepService } from '../../src/modules/sla/sla-sweep.service.ts';
 import {
+  type AppDatabase,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
-  registerOwner,
+  createAppTestDb,
+  createFixtureTestDb,
+  type FixtureDatabase,
   type RegisteredOwner,
+  registerOwner,
 } from './helpers.ts';
 
 // M8: the resolution SLA pauses while a ticket is PENDING. Against real PostgreSQL: the
@@ -27,7 +30,8 @@ import {
 const MINUTE = 60_000;
 const silent = createLogger({ level: 'silent', version: 'test' });
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let app: ReturnType<typeof buildIntegrationApp>['app'];
 let org: RegisteredOwner & { customerId: string; policyId: string };
 let nextNumber = 60_000;
@@ -41,7 +45,7 @@ function nextWindow(): (minutes: number) => Date {
 
 function sweeper(now: Date) {
   return createSlaSweepService({
-    repository: createSlaSweepRepository(db),
+    repository: createSlaSweepRepository(appDb),
     clock: { now: () => now },
     logger: silent,
     batchSize: 100,
@@ -113,8 +117,9 @@ async function recentTicket(minutesAgo: number, extra: Partial<TicketSetup> = {}
 }
 
 beforeAll(async () => {
-  db = createTestDb();
-  app = buildIntegrationApp(db).app;
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  app = buildIntegrationApp(appDb).app;
   const owner = await registerOwner(app, 'sla-pause');
   const customer = await db.customer.create({
     data: { organizationId: owner.organizationId, email: 'sla-pause@example.com' },
@@ -128,6 +133,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 describe('SLA pause: status write paths', () => {

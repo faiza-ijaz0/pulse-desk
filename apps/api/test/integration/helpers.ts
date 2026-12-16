@@ -1,10 +1,19 @@
 import { randomUUID } from 'node:crypto';
-import { createPrismaClient, loadWorkspaceEnv, type Database, type Role } from '@pulsedesk/db';
+import {
+  createPrismaClient,
+  dbContext,
+  loadWorkspaceEnv,
+  runWithDbContext,
+  type Database,
+  type Role,
+} from '@pulsedesk/db';
 import { assertSafeTestDatabase, runtimeTestDatabase } from '@pulsedesk/db/testing';
 import request from 'supertest';
+import { afterAll, expect } from 'vitest';
 import { createApiRouter } from '../../src/api-router.ts';
 import { createApp } from '../../src/app.ts';
 import type { Clock } from '../../src/lib/clock.ts';
+import { databaseIsolationOptions } from '../../src/lib/database-isolation.ts';
 import { createLogger } from '../../src/lib/logger.ts';
 import { hashPassword } from '../../src/modules/auth/password.ts';
 import { WEB_ORIGIN, captureLogs, testEnv } from '../helpers.ts';
@@ -29,15 +38,111 @@ export function testOwnerDatabaseUrl(): string {
   return assertSafeTestDatabase(process.env).url;
 }
 
-/** A real client against the test database, with the tenant guard on (as in development). */
-export function createTestDb(): Database {
-  return createPrismaClient({ connectionString: testDatabaseUrl(), tenantGuard: true });
+declare const appBrand: unique symbol;
+declare const fixtureBrand: unique symbol;
+
+/**
+ * The application's client (Phase 3, M2.6 Stage B): the restricted runtime role (when
+ * TEST_RUNTIME_DATABASE_URL is set), built from configuration exactly as server.ts builds it,
+ * with DB_TENANT_CONTEXT=on and DB_CONTEXT_VIOLATIONS=enforce. Requests, services and
+ * repositories run on it, each in the database context production gives it; a query in the
+ * wrong context throws DbContextViolationError.
+ */
+export type AppDatabase = Database & { readonly [appBrand]: true };
+
+/**
+ * The owner of the test database, with no database context: the test's own fixtures,
+ * assertions and cleanup, never application code. (The owner bypasses row-level security
+ * that is not forced, so later stages can keep using it with the shadow policies applied.)
+ */
+export type FixtureDatabase = Database & { readonly [fixtureBrand]: true };
+
+export function createAppTestDb(
+  options: { maxConnections?: number; timeZone?: string } = {},
+): AppDatabase {
+  const logs = captureLogs();
+  const logger = createLogger({ level: 'info', version: 'test', destination: logs.stream });
+  const isolation = databaseIsolationOptions(
+    testEnv({
+      DATABASE_URL: testDatabaseUrl(),
+      DB_TENANT_CONTEXT: 'on',
+      DB_CONTEXT_VIOLATIONS: 'enforce',
+    }),
+    logger,
+  );
+  if (isolation.dbContext?.apply !== 'on' || isolation.dbContext.violations !== 'enforce') {
+    throw new Error('The application test client must apply and enforce database contexts.');
+  }
+  const url = new URL(testDatabaseUrl());
+  if (options.timeZone !== undefined)
+    url.searchParams.set('options', `-c TimeZone=${options.timeZone}`);
+  return createPrismaClient({
+    connectionString: url.toString(),
+    tenantGuard: true,
+    ...(options.maxConnections !== undefined && { maxConnections: options.maxConnections }),
+    ...isolation,
+  }) as AppDatabase;
 }
 
-/** Like createTestDb, but connected as the owner: only for checks that need owner rights. */
-export function createOwnerTestDb(): Database {
-  return createPrismaClient({ connectionString: testOwnerDatabaseUrl(), tenantGuard: true });
+/** The fixture client: the owner, inert (no database context), tenant guard on. */
+export function createFixtureTestDb(): FixtureDatabase {
+  return createPrismaClient({
+    connectionString: testOwnerDatabaseUrl(),
+    tenantGuard: true,
+  }) as FixtureDatabase;
 }
+
+/**
+ * Runs direct service or repository calls in the context requireTenant gives a member's
+ * request (the organization from the session, and the user).
+ */
+export function inTenantOf<T>(
+  member: { organizationId: string; userId: string | null },
+  work: () => Promise<T>,
+): Promise<T> {
+  return runWithDbContext(dbContext.tenant(member.organizationId, member.userId), work);
+}
+
+/**
+ * `service` with each method run in the tenant context requireTenant gives a request: every
+ * tenant service method takes the request's TenantContext as its first argument.
+ */
+export function asTenantService<S extends object>(service: S): S {
+  return new Proxy(service, {
+    get(target, key, receiver) {
+      const value: unknown = Reflect.get(target, key, receiver);
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        const tenant = args[0] as { organizationId: string; userId: string };
+        return inTenantOf(tenant, () =>
+          (value as (...a: unknown[]) => Promise<unknown>).apply(target, args),
+        );
+      };
+    },
+  });
+}
+
+/** Runs direct calls in the context requireAuth gives a signed-in user's request. */
+export function inUserContext<T>(userId: string, work: () => Promise<T>): Promise<T> {
+  return runWithDbContext(dbContext.user(userId), work);
+}
+
+/**
+ * Every line logged by the integration apps of this test file. Under enforcement a context
+ * violation inside a request throws, and the error handler logs it as an unexpected error;
+ * the check below fails the file if any such line was written, so a violation can't hide
+ * behind a test that expects a 500.
+ */
+const appLogs: Record<string, unknown>[][] = [];
+const VIOLATION = /DbContextViolationError|Database context violation|db_context_violation/;
+
+export function loggedContextViolations(): Record<string, unknown>[] {
+  return appLogs.flat().filter((line) => VIOLATION.test(JSON.stringify(line)));
+}
+
+afterAll(() => {
+  expect(loggedContextViolations()).toEqual([]);
+});
 
 /**
  * The production composition (createApp + createApiRouter) against real PostgreSQL. The auth
@@ -45,7 +150,7 @@ export function createOwnerTestDb(): Database {
  * one IP; the dedicated rate-limit tests lower it again.
  */
 export function buildIntegrationApp(
-  db: Database,
+  db: AppDatabase,
   env: Record<string, string> = {},
   // One API instance's clock; the M9 gate tests run two "instances" with different clocks.
   clock: Clock = { now: () => new Date() },
@@ -57,6 +162,7 @@ export function buildIntegrationApp(
     ...env,
   });
   const logs = captureLogs();
+  appLogs.push(logs.lines);
   const logger = createLogger({ level: 'info', version: 'test', destination: logs.stream });
   const app = createApp({
     env: parsed,
@@ -118,7 +224,7 @@ let passwordHash: Promise<string> | undefined;
 
 /** Creates a user directly in the database and adds them to an organization. */
 export async function addMember(
-  db: Database,
+  db: FixtureDatabase,
   organizationId: string,
   role: Role,
   label: string = role,
@@ -147,7 +253,7 @@ export function sessionCookieFrom(setCookie: string[] | string | undefined, name
 }
 
 /** Deletes every organization and user created by these suites. */
-export async function cleanupTestData(db: Database): Promise<void> {
+export async function cleanupTestData(db: FixtureDatabase): Promise<void> {
   const domain = { endsWith: `@${TEST_EMAIL_DOMAIN}` };
   await db.organization.deleteMany({
     where: { memberships: { some: { user: { email: domain } } } },

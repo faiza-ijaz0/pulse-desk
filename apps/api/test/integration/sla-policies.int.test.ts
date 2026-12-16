@@ -1,4 +1,3 @@
-import type { Database } from '@pulsedesk/db';
 import {
   DEFAULT_SLA_TARGETS,
   problemDetailsSchema,
@@ -9,14 +8,17 @@ import {
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   addMember,
-  buildIntegrationApp,
+  type AppDatabase,
   browser,
+  type Browser,
+  buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  type FixtureDatabase,
+  type RegisteredOwner,
   registerOwner,
   signIn,
-  type Browser,
-  type RegisteredOwner,
 } from './helpers.ts';
 
 // SLA policy management against real PostgreSQL: the default policy created at sign-up, the
@@ -27,7 +29,8 @@ import {
 const MINUTE = 60_000;
 const PATH = '/api/v1/sla-policy';
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let app: ReturnType<typeof buildIntegrationApp>['app'];
 let orgA: RegisteredOwner;
 let orgB: RegisteredOwner;
@@ -101,8 +104,9 @@ async function orgWithoutPolicy(label: string) {
 }
 
 beforeAll(async () => {
-  db = createTestDb();
-  app = buildIntegrationApp(db).app;
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  app = buildIntegrationApp(appDb).app;
   orgA = await registerOwner(app, 'sla-policy-a');
   orgB = await registerOwner(app, 'sla-policy-b');
   const admin = await addMember(db, orgA.organizationId, 'ADMIN', 'sla-policy-a-admin');
@@ -114,6 +118,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 describe('reading the SLA policy', () => {

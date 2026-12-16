@@ -1,4 +1,3 @@
-import type { Database } from '@pulsedesk/db';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Clock } from '../../src/lib/clock.ts';
 import { createLogger } from '../../src/lib/logger.ts';
@@ -13,12 +12,16 @@ import { createSlaSweepRepository } from '../../src/modules/sla/sla-sweep.reposi
 import { createSlaSweepService } from '../../src/modules/sla/sla-sweep.service.ts';
 import { createTicketsRepository } from '../../src/modules/tickets/tickets.repository.ts';
 import {
+  type AppDatabase,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  inTenantOf,
+  type FixtureDatabase,
+  type RegisteredOwner,
   registerOwner,
   signIn,
-  type RegisteredOwner,
 } from './helpers.ts';
 
 // M9: the SLA pause gate against real PostgreSQL — activation and deactivation under their
@@ -33,7 +36,8 @@ const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
 const silent = createLogger({ level: 'silent', version: 'test' });
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let org: RegisteredOwner & { customerId: string; policyId: string };
 let nextNumber = 70_000;
 
@@ -41,7 +45,7 @@ const fixed = (at: Date): Clock => ({ now: () => at });
 
 function gateService(
   clock: Clock,
-  repository: SlaPauseGateRepository = createSlaPauseGateRepository(db),
+  repository: SlaPauseGateRepository = createSlaPauseGateRepository(appDb),
 ) {
   return createSlaPauseGateService({ repository, clock, logger: silent });
 }
@@ -49,7 +53,7 @@ function gateService(
 /** A repository whose gate scope is altered by `override` (fault injection, pauses). */
 function wrapped(
   override: (scope: GateScope) => GateScope,
-  inner: SlaPauseGateRepository = createSlaPauseGateRepository(db),
+  inner: SlaPauseGateRepository = createSlaPauseGateRepository(appDb),
 ): SlaPauseGateRepository {
   return { ...inner, withGateLock: (fn) => inner.withGateLock((scope) => fn(override(scope))) };
 }
@@ -135,9 +139,10 @@ async function dormantAndEmpty() {
 }
 
 beforeAll(async () => {
-  db = createTestDb();
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
   await cleanupTestData(db);
-  const app = buildIntegrationApp(db).app;
+  const app = buildIntegrationApp(appDb).app;
   const owner = await registerOwner(app, 'sla-pause-gate');
   const customer = await db.customer.create({
     data: { organizationId: owner.organizationId, email: 'sla-pause-gate@example.com' },
@@ -156,6 +161,7 @@ afterAll(async () => {
   const outcome = await gateService(fixed(new Date())).activate();
   expect(['activated', 'noop']).toContain(outcome.kind);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 describe('activation', () => {
@@ -193,7 +199,7 @@ describe('failed activation leaves the gate and every ticket exactly as they wer
   it('when the Ticket table lock times out behind a held row lock', async () => {
     const ticket = await ticketIn({ status: 'PENDING' });
     const before = await snapshot();
-    const impatient = createSlaPauseGateRepository(db, {
+    const impatient = createSlaPauseGateRepository(appDb, {
       ...DEFAULT_GATE_LOCK_OPTIONS,
       lockTimeoutMs: 200,
     });
@@ -302,7 +308,7 @@ describe('two API instances with different clocks (documented limitation, exact 
     await gateService(fixed(tA)).activate(); // instance A's clock
 
     const tB = new Date(tA.getTime() + 60 * SECOND + 7 * SECOND); // B runs 7 s ahead
-    const appB = buildIntegrationApp(db, {}, fixed(tB)).app;
+    const appB = buildIntegrationApp(appDb, {}, fixed(tB)).app;
     const clientB = await signIn(appB, org.email);
     await clientB.patch(`/api/v1/tickets/${ticket.number}`, { status: 'OPEN' }).expect(200);
 
@@ -319,7 +325,7 @@ describe('two API instances with different clocks (documented limitation, exact 
     await gateService(fixed(tA)).activate();
 
     const tB = new Date(tA.getTime() + 10 * SECOND - 30 * SECOND);
-    const appB = buildIntegrationApp(db, {}, fixed(tB)).app;
+    const appB = buildIntegrationApp(appDb, {}, fixed(tB)).app;
     const clientB = await signIn(appB, org.email);
     await clientB.patch(`/api/v1/tickets/${ticket.number}`, { status: 'OPEN' }).expect(200);
 
@@ -362,22 +368,31 @@ describe('lock order between ticket writes and the gate', () => {
   it('a writer holding the row lock commits under DORMANT rules; activation then stamps its ticket', async () => {
     const ticket = await ticketIn({ status: 'OPEN' });
     const T = new Date();
-    let activation: Promise<unknown> | undefined;
     let settled = false;
-
-    await createTicketsRepository(db).write(org.organizationId, async (scope) => {
-      const locked = await scope.lockTicket(ticket.number);
-      expect(await scope.slaPauseGate()).toEqual({ state: 'DORMANT', contractVersion: 1 });
-      activation = gateService(fixed(T))
+    // The activation is chained here, at the test's top level, so it runs outside the
+    // writer's tenant context (which may not switch to a system operation, Phase 3 M2.5);
+    // the writer only releases it while holding its row lock.
+    let release!: () => void;
+    const activation = new Promise<void>((resolve) => (release = resolve)).then(() =>
+      gateService(fixed(T))
         .activate()
         .finally(() => {
           settled = true;
-        });
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      expect(settled).toBe(false); // waiting for this transaction's row lock
-      await scope.updateTicket(locked!.id, { status: 'PENDING', updatedAt: new Date() });
-      return ticket.number;
-    });
+        }),
+    );
+
+    // In the tenant context requireTenant gives the writer's request.
+    await inTenantOf(org, () =>
+      createTicketsRepository(appDb).write(org.organizationId, async (scope) => {
+        const locked = await scope.lockTicket(ticket.number);
+        expect(await scope.slaPauseGate()).toEqual({ state: 'DORMANT', contractVersion: 1 });
+        release();
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(settled).toBe(false); // waiting for this transaction's row lock
+        await scope.updateTicket(locked!.id, { status: 'PENDING', updatedAt: new Date() });
+        return ticket.number;
+      }),
+    );
 
     expect(await activation).toMatchObject({ kind: 'activated', stampedTickets: 1 });
     expect((await stored(ticket.id)).slaPausedAt).toEqual(T);
@@ -405,7 +420,7 @@ describe('lock order between ticket writes and the gate', () => {
     await activationHoldsLocks;
 
     const W = new Date(Date.now() + 5 * SECOND);
-    const appW = buildIntegrationApp(db, {}, fixed(W)).app;
+    const appW = buildIntegrationApp(appDb, {}, fixed(W)).app;
     const writer = await signIn(appW, org.email);
     let written = false;
     const write = writer
@@ -453,8 +468,15 @@ describe('the breach sweep across activation', () => {
     const sweepNow = at(120);
     const activationAt = at(180); // later than the sweep's (stale) now
 
-    const inner = createSlaSweepRepository(db);
+    const inner = createSlaSweepRepository(appDb);
     let activated = false;
+    // The activation is chained here, at the test's top level, so it runs outside the sweep's
+    // database contexts (a ticket's tenant context may not switch to a system operation,
+    // Phase 3 M2.5); the sweep only releases it and waits for it to commit.
+    let release!: () => void;
+    const activation = new Promise<void>((resolve) => (release = resolve)).then(() =>
+      gateService(fixed(activationAt)).activate(),
+    );
     const sweep = createSlaSweepService({
       repository: {
         ...inner,
@@ -462,7 +484,8 @@ describe('the breach sweep across activation', () => {
         async withLockedTicket(candidate, fn) {
           if (!activated) {
             activated = true;
-            expect((await gateService(fixed(activationAt)).activate()).kind).toBe('activated');
+            release();
+            expect((await activation).kind).toBe('activated');
           }
           return inner.withLockedTicket(candidate, fn);
         },

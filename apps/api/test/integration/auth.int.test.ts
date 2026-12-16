@@ -6,7 +6,7 @@ import {
   problemDetailsSchema,
   ticketDetailResponseSchema,
 } from '@pulsedesk/shared';
-import { prismaErrorCode, type Database } from '@pulsedesk/db';
+import { prismaErrorCode } from '@pulsedesk/db';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { hash } from '@node-rs/argon2';
@@ -15,29 +15,36 @@ import { needsRehash, verifyPassword } from '../../src/modules/auth/password.ts'
 import { hashSessionToken } from '../../src/modules/auth/session-token.ts';
 import { TEST_ENV_DEFAULTS, WEB_ORIGIN } from '../helpers.ts';
 import {
-  PASSWORD,
   addMember,
+  type AppDatabase,
   browser,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  inTenantOf,
+  type FixtureDatabase,
+  PASSWORD,
   registerOwner,
   sessionCookieFrom,
   signIn,
   uniqueEmail,
 } from './helpers.ts';
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let app: ReturnType<typeof buildIntegrationApp>['app'];
 
 beforeAll(() => {
-  db = createTestDb();
-  app = buildIntegrationApp(db).app;
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  app = buildIntegrationApp(appDb).app;
 });
 
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 function registration(email = uniqueEmail('reg')) {
@@ -136,10 +143,13 @@ describe('POST /api/v1/auth/register', () => {
                (SELECT count(*)::int FROM "SlaTarget") AS targets`;
     const before = await countPolicies();
 
-    const error: unknown = await createAuthRepository(db)
-      .createAccount({
-        user: { id: randomUUID(), name: 'Rolled Back', email, passwordHash: 'not-a-real-hash' },
-        organization: { id: randomUUID(), name: 'Rolled Back Co', slug },
+    // In the new organization's own tenant context, as the registration service runs it.
+    const userId = randomUUID();
+    const organizationId = randomUUID();
+    const error: unknown = await inTenantOf({ organizationId, userId }, () =>
+      createAuthRepository(appDb).createAccount({
+        user: { id: userId, name: 'Rolled Back', email, passwordHash: 'not-a-real-hash' },
+        organization: { id: organizationId, name: 'Rolled Back Co', slug },
         session: {
           tokenHash: taken.tokenHash,
           expiresAt: new Date(Date.now() + 60_000),
@@ -147,8 +157,8 @@ describe('POST /api/v1/auth/register', () => {
           userAgent: undefined,
         },
         audit: { ipAddress: undefined, requestId: 'rollback-test' },
-      })
-      .catch((e: unknown) => e);
+      }),
+    ).catch((e: unknown) => e);
 
     expect(prismaErrorCode(error)).toBe('P2002');
     expect(await db.organization.findUnique({ where: { slug } })).toBeNull();
@@ -414,7 +424,7 @@ describe('POST /api/v1/auth/logout', () => {
 
 describe('cookie configuration', () => {
   it('marks the cookie Secure under the production-style __Host- name', async () => {
-    const secureApp = buildIntegrationApp(db, {
+    const secureApp = buildIntegrationApp(appDb, {
       SESSION_COOKIE_NAME: '__Host-pd_sid',
       SESSION_COOKIE_SECURE: 'true',
     }).app;
@@ -429,7 +439,7 @@ describe('cookie configuration', () => {
 
 describe('logging', () => {
   it('never writes passwords, password hashes or session tokens to the logs', async () => {
-    const { app: loggedApp, logs } = buildIntegrationApp(db);
+    const { app: loggedApp, logs } = buildIntegrationApp(appDb);
     const email = uniqueEmail('logs');
     const register = await browser(loggedApp)
       .post('/api/v1/auth/register', registration(email))
@@ -451,7 +461,7 @@ describe('logging', () => {
 
 describe('auth rate limiting', () => {
   it('limits failed logins per target email, even when spread across client IPs', async () => {
-    const { app: limited } = buildIntegrationApp(db, {
+    const { app: limited } = buildIntegrationApp(appDb, {
       RATE_LIMIT_AUTH_PER_15_MINUTES: '3',
       TRUST_PROXY_HOPS: '1',
     });
@@ -476,7 +486,7 @@ describe('auth rate limiting', () => {
   });
 
   it('limits failed logins per client IP across different emails', async () => {
-    const { app: limited } = buildIntegrationApp(db, { RATE_LIMIT_AUTH_PER_15_MINUTES: '3' });
+    const { app: limited } = buildIntegrationApp(appDb, { RATE_LIMIT_AUTH_PER_15_MINUTES: '3' });
     for (let i = 0; i < 3; i++) {
       await browser(limited)
         .post('/api/v1/auth/login', { email: uniqueEmail(`spray${i}`), password: 'guess' })
@@ -488,7 +498,7 @@ describe('auth rate limiting', () => {
   });
 
   it('does not count successful sign-ins', async () => {
-    const { app: limited } = buildIntegrationApp(db, { RATE_LIMIT_AUTH_PER_15_MINUTES: '2' });
+    const { app: limited } = buildIntegrationApp(appDb, { RATE_LIMIT_AUTH_PER_15_MINUTES: '2' });
     const owner = await registerOwner(app, 'rl-ok');
     for (let i = 0; i < 4; i++) {
       await browser(limited)
@@ -498,7 +508,7 @@ describe('auth rate limiting', () => {
   });
 
   it('limits registrations per IP and ignores spoofed X-Forwarded-For without a trusted proxy', async () => {
-    const { app: limited } = buildIntegrationApp(db, { RATE_LIMIT_AUTH_PER_15_MINUTES: '2' });
+    const { app: limited } = buildIntegrationApp(appDb, { RATE_LIMIT_AUTH_PER_15_MINUTES: '2' });
     for (let i = 0; i < 2; i++) {
       await browser(limited)
         .post('/api/v1/auth/register', registration())
@@ -512,7 +522,7 @@ describe('auth rate limiting', () => {
   });
 
   it('keys limits on the forwarded client IP behind a trusted proxy', async () => {
-    const { app: proxied } = buildIntegrationApp(db, {
+    const { app: proxied } = buildIntegrationApp(appDb, {
       RATE_LIMIT_AUTH_PER_15_MINUTES: '1',
       TRUST_PROXY_HOPS: '1',
     });
@@ -539,7 +549,7 @@ describe('auth rate limiting', () => {
     ['1', '192.0.2.40'], // the entry the one trusted proxy appended
     ['2', '198.51.100.7'], // one further left: forgeable unless two proxies really exist
   ])('with TRUST_PROXY_HOPS=%s records %s as the sign-in IP', async (hops, expected) => {
-    const { app: proxied } = buildIntegrationApp(db, { TRUST_PROXY_HOPS: hops });
+    const { app: proxied } = buildIntegrationApp(appDb, { TRUST_PROXY_HOPS: hops });
     const owner = await registerOwner(app, `hops-${hops}`);
     await browser(proxied)
       .post('/api/v1/auth/login', { email: owner.email, password: PASSWORD })

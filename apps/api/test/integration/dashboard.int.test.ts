@@ -1,4 +1,4 @@
-import type { Database, TicketPriority, TicketStatus } from '@pulsedesk/db';
+import type { TicketPriority, TicketStatus } from '@pulsedesk/db';
 import {
   ACTIVE_TICKET_STATUSES,
   dashboardSummaryResponseSchema,
@@ -15,12 +15,16 @@ import { createDashboardRepository } from '../../src/modules/dashboard/dashboard
 import { createDashboardService } from '../../src/modules/dashboard/dashboard.service.ts';
 import {
   addMember,
+  type AppDatabase,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  inTenantOf,
+  type FixtureDatabase,
+  type RegisteredOwner,
   registerOwner,
   signIn,
-  type RegisteredOwner,
 } from './helpers.ts';
 import { WEB_ORIGIN } from '../helpers.ts';
 
@@ -35,7 +39,8 @@ const DAY = 24 * HOUR;
 const NOW = new Date('2030-06-15T12:00:00.000Z');
 const at = (ms: number) => new Date(NOW.getTime() + ms);
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let app: ReturnType<typeof buildIntegrationApp>['app'];
 let labelIndex = 0;
 
@@ -96,15 +101,12 @@ async function ticket(org: Org, setup: TicketSetup = {}) {
 /** The dashboard at NOW, as the given member sees it. */
 async function summaryAt(org: Org, role: Role = 'OWNER', userId = org.userId) {
   const service = createDashboardService({
-    repository: createDashboardRepository(db),
+    repository: createDashboardRepository(appDb),
     clock: { now: () => NOW },
   });
-  const summary = await service.summary({
-    organizationId: org.organizationId,
-    userId,
-    role,
-    requestId: 'int-test',
-  });
+  const summary = await inTenantOf({ organizationId: org.organizationId, userId }, () =>
+    service.summary({ organizationId: org.organizationId, userId, role, requestId: 'int-test' }),
+  );
   return dashboardSummaryResponseSchema.parse(summary);
 }
 
@@ -114,13 +116,15 @@ async function fetchSummary(client: RegisteredOwner['client']): Promise<Dashboar
 }
 
 beforeAll(() => {
-  db = createTestDb();
-  app = buildIntegrationApp(db).app;
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  app = buildIntegrationApp(appDb).app;
 });
 
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 describe('GET /api/v1/dashboard: access', () => {

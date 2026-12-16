@@ -1,4 +1,4 @@
-import { createPrismaClient, type Database, type TicketPriority } from '@pulsedesk/db';
+import { dbContext, runWithDbContext, type TicketPriority } from '@pulsedesk/db';
 import { ticketDetailResponseSchema } from '@pulsedesk/shared';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDatabaseTimeSource } from '../../src/lib/db-time.ts';
@@ -6,12 +6,14 @@ import { createLogger } from '../../src/lib/logger.ts';
 import { createSlaSweepRepository } from '../../src/modules/sla/sla-sweep.repository.ts';
 import { createSlaSweepService } from '../../src/modules/sla/sla-sweep.service.ts';
 import {
+  type AppDatabase,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
-  registerOwner,
-  testDatabaseUrl,
+  createAppTestDb,
+  createFixtureTestDb,
+  type FixtureDatabase,
   type RegisteredOwner,
+  registerOwner,
 } from './helpers.ts';
 
 // The SLA breach sweep against real PostgreSQL: the candidate SQL and its index predicates,
@@ -26,7 +28,8 @@ import {
 const MINUTE = 60_000;
 const silent = createLogger({ level: 'silent', version: 'test' });
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let app: ReturnType<typeof buildIntegrationApp>['app'];
 let orgA: RegisteredOwner & { customerId: string };
 let orgB: RegisteredOwner & { customerId: string };
@@ -41,7 +44,7 @@ function nextWindow(): (minutes: number) => Date {
 
 function sweeper(now: Date, options: { batchSize?: number; maxBatchesPerTarget?: number } = {}) {
   return createSlaSweepService({
-    repository: createSlaSweepRepository(db),
+    repository: createSlaSweepRepository(appDb),
     clock: { now: () => now },
     logger: silent,
     batchSize: options.batchSize ?? 100,
@@ -105,8 +108,9 @@ function breachEvents(org: typeof orgA, ticketId: string) {
 }
 
 beforeAll(async () => {
-  db = createTestDb();
-  app = buildIntegrationApp(db).app;
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  app = buildIntegrationApp(appDb).app;
   orgA = await withCustomer(await registerOwner(app, 'sla-sweep-a'));
   orgB = await withCustomer(await registerOwner(app, 'sla-sweep-b'));
 }, 60_000);
@@ -114,6 +118,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 describe('SLA breach sweep', () => {
@@ -288,12 +293,13 @@ describe('SLA breach sweep', () => {
         resolutionDueAt: t(5000),
       });
 
-      const url = new URL(testDatabaseUrl());
-      url.searchParams.set('options', `-c TimeZone=${zone}`);
-      const zoned = createPrismaClient({ connectionString: url.toString(), tenantGuard: true });
+      const zoned = createAppTestDb({ timeZone: zone });
       try {
-        const settings = await zoned.$queryRaw<{ zone: string }[]>`
-          SELECT current_setting('TimeZone') AS zone`;
+        // Raw SQL needs a context: the sweep's own discovery operation, where it runs.
+        const settings = await runWithDbContext(
+          dbContext.system('sla-sweep-discovery'),
+          () => zoned.$queryRaw<{ zone: string }[]>`SELECT current_setting('TimeZone') AS zone`,
+        );
         expect(settings[0]?.zone).toBe(zone);
 
         const result = await createSlaSweepService({
@@ -470,9 +476,9 @@ describe('SLA breach sweep on database time', () => {
     expect((await stored(orgA, ticket.id)).firstResponseBreachedAt).toBeNull();
 
     const service = createSlaSweepService({
-      repository: createSlaSweepRepository(db),
+      repository: createSlaSweepRepository(appDb),
       clock: { now: () => lagging },
-      timeSource: createDatabaseTimeSource(db),
+      timeSource: createDatabaseTimeSource(appDb),
       logger: silent,
       batchSize: 100,
     });

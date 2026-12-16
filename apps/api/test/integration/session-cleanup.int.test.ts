@@ -1,13 +1,15 @@
 import { randomBytes } from 'node:crypto';
-import type { Database } from '@pulsedesk/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createSessionCleanupRepository } from '../../src/modules/session-cleanup/session-cleanup.repository.ts';
 import { createSessionCleanupService } from '../../src/modules/session-cleanup/session-cleanup.service.ts';
 import {
+  type AppDatabase,
   browser,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  type FixtureDatabase,
   registerOwner,
 } from './helpers.ts';
 
@@ -15,22 +17,25 @@ const DAY = 86_400_000;
 const IDLE_MINUTES = 720;
 const RETENTION_DAYS = 30;
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let built: ReturnType<typeof buildIntegrationApp>;
 
 beforeAll(() => {
-  db = createTestDb();
-  built = buildIntegrationApp(db);
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  built = buildIntegrationApp(appDb);
 });
 
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 function cleanupService(now: Date, batchSize = 100, maxBatches = 10) {
   return createSessionCleanupService({
-    repository: createSessionCleanupRepository(db),
+    repository: createSessionCleanupRepository(appDb),
     clock: { now: () => now },
     retentionDays: RETENTION_DAYS,
     idleTimeoutMinutes: IDLE_MINUTES,

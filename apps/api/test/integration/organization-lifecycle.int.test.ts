@@ -1,32 +1,37 @@
 import { randomBytes } from 'node:crypto';
-import type { Database } from '@pulsedesk/db';
 import { authSessionSchema, problemDetailsSchema } from '@pulsedesk/shared';
 import supertest, { type Response } from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { describeLoggedError } from '../db-error-diagnostics.ts';
 import {
-  PASSWORD,
   addMember,
+  type AppDatabase,
+  type Browser,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  type FixtureDatabase,
+  PASSWORD,
+  type RegisteredOwner,
   registerOwner,
   signIn,
-  type Browser,
-  type RegisteredOwner,
 } from './helpers.ts';
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let built: ReturnType<typeof buildIntegrationApp>;
 
 beforeAll(() => {
-  db = createTestDb();
-  built = buildIntegrationApp(db);
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  built = buildIntegrationApp(appDb);
 });
 
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 function code(res: Response): string {

@@ -61,9 +61,25 @@ INSERT, UPDATE, DELETE` on the `public` tables only (never `_prisma_migrations`)
   connection (pg and Prisma), concurrent tenants, and a SECURITY DEFINER discovery function;
 - `packages/db/test/runtime-role.int.test.ts` pins the role's limits on the real schema (no DDL,
   `TRUNCATE`, trigger or RLS changes, migration history, role or database creation, `SET ROLE`
-  to the owner) and the list of tables M3 will put under RLS.
+  to the owner) and the list of tables M3 will put under RLS;
+- `apps/api/test/integration/request-context.int.test.ts` runs the whole app on a client that
+  applies the database context and enforces violations (so a query in the wrong context is a
+  500), with probe routes reading `current_setting` through the real requireAuth and
+  requireTenant: the user and tenant transitions, client-supplied organization IDs,
+  `next(error)` and rejected handlers, concurrent organizations on one connection, and the
+  anonymous, user, tenant and system routes. `apps/api/test/request-db-context.test.ts` covers
+  the same lifecycle without a database.
+- `apps/api/test/integration/transaction-sites.int.test.ts` checks that every transaction
+  site migrated to `runTransaction` (M2.2) keeps its isolation level, `READ ONLY` and
+  `SET LOCAL` timeouts, that a retry applies the database context again, and that nothing
+  is left on the pooled connection afterwards.
+- `packages/db/test/db-context.int.test.ts` tests the database context on the real client
+  (docs/architecture/data-model.md, "Database context"), with the planned policy on `Tag` for
+  that file only: standalone, nested, raw, interactive and batch operations, missing context
+  and lazy promises in enforce and log modes, transaction characteristics and their order,
+  retries, a pool of one connection with failures, and concurrent tenants.
 
-Unset, suites connect as the owner as before and the two RLS files are skipped; under CI
+Unset, suites connect as the owner as before and the three RLS files are skipped; under CI
 (`CI=true`) an unset runtime URL is an error, so CI can't silently stop testing it.
 
 The SLA pause gate is global state. A freshly migrated database starts `DORMANT`;

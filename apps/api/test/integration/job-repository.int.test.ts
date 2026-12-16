@@ -1,9 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import type { Database } from '@pulsedesk/db';
+import { dbContext, runWithDbContext, type Database } from '@pulsedesk/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { classifyInitError, JobSchemaError } from '../../src/lib/jobs/job-errors.ts';
 import { createJobRepository, type JobStore } from '../../src/lib/jobs/job.repository.ts';
-import { createTestDb } from './helpers.ts';
+import {
+  type AppDatabase,
+  createAppTestDb,
+  createFixtureTestDb,
+  type FixtureDatabase,
+} from './helpers.ts';
 
 // The durable-job lease repository against real PostgreSQL: atomic claims under concurrency,
 // fencing, abandoned-run recovery, heartbeats, retention and the migration's constraints.
@@ -13,7 +18,8 @@ const W1 = '00000000-0000-4000-8000-000000000001';
 const W2 = '00000000-0000-4000-8000-000000000002';
 const LEASE = 120_000;
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let store: JobStore;
 const created: string[] = [];
 
@@ -47,8 +53,9 @@ async function expireLease(name: string) {
 }
 
 beforeAll(() => {
-  db = createTestDb();
-  store = createJobRepository(db);
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  store = createJobRepository(appDb);
 });
 
 afterAll(async () => {
@@ -60,6 +67,7 @@ afterAll(async () => {
     await db.$executeRaw`DELETE FROM "JobSchedule" WHERE "name" = ${name}`;
   }
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 describe('probe', () => {
@@ -117,11 +125,14 @@ describe('seed', () => {
     const plain = await store.readSchedules([name]);
     expect(plain.now.getTime()).toBeGreaterThan(before - 5_000);
     expect(plain.now.getTime()).toBeLessThan(Date.now() + 5_000);
-    const shifted = await db.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT set_config('TimeZone', 'Pacific/Kiritimati', true)`;
-      // Only $queryRaw is used by readSchedules, so the transaction client stands in for db.
-      return createJobRepository(tx as unknown as Database).readSchedules([name]);
-    });
+    // The jobs operation's own context, entered before the transaction as the runner does.
+    const shifted = await runWithDbContext(dbContext.system('jobs'), () =>
+      appDb.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT set_config('TimeZone', 'Pacific/Kiritimati', true)`;
+        // Only $queryRaw is used by readSchedules, so the transaction client stands in for db.
+        return createJobRepository(tx as unknown as Database).readSchedules([name]);
+      }),
+    );
     expect(shifted.schedules[0]!.nextRunAt).toEqual(plain.schedules[0]!.nextRunAt);
     expect(Math.abs(shifted.now.getTime() - plain.now.getTime())).toBeLessThan(5_000);
   });

@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import type { Database } from '@pulsedesk/db';
 import {
   auditLogResponseSchema,
   encodeAuditLogCursor,
@@ -10,26 +9,32 @@ import supertest from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   addMember,
+  type AppDatabase,
+  type Browser,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  type FixtureDatabase,
+  type RegisteredOwner,
   registerOwner,
   signIn,
-  type Browser,
-  type RegisteredOwner,
 } from './helpers.ts';
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let built: ReturnType<typeof buildIntegrationApp>;
 
 beforeAll(() => {
-  db = createTestDb();
-  built = buildIntegrationApp(db);
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  built = buildIntegrationApp(appDb);
 });
 
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 async function readLog(client: Browser, query = ''): Promise<AuditEntry[]> {

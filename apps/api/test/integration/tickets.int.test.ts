@@ -1,10 +1,4 @@
-import type {
-  Database,
-  Prisma,
-  TicketEventType,
-  TicketPriority,
-  TicketStatus,
-} from '@pulsedesk/db';
+import type { Prisma, TicketEventType, TicketPriority, TicketStatus } from '@pulsedesk/db';
 import {
   problemDetailsSchema,
   tagListResponseSchema,
@@ -19,16 +13,20 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WEB_ORIGIN } from '../helpers.ts';
 import {
   addMember,
+  type AppDatabase,
+  type Browser,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  type FixtureDatabase,
+  type RegisteredOwner,
   registerOwner,
   signIn,
-  type Browser,
-  type RegisteredOwner,
 } from './helpers.ts';
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let built: ReturnType<typeof buildIntegrationApp>;
 let app: ReturnType<typeof buildIntegrationApp>['app'];
 
@@ -313,8 +311,9 @@ async function addTicketOneHistory() {
 }
 
 beforeAll(async () => {
-  db = createTestDb();
-  built = buildIntegrationApp(db);
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  built = buildIntegrationApp(appDb);
   app = built.app;
   desk = await createHelpdesk();
   foreign = await createForeignTenant();
@@ -324,6 +323,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 function problemOf(body: unknown) {

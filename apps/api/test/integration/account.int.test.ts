@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
-import type { Database, TransactionClient } from '@pulsedesk/db';
+import type { TransactionClient } from '@pulsedesk/db';
 import {
   accountSessionListResponseSchema,
   authSessionSchema,
@@ -16,33 +16,40 @@ import { createAccountRepository } from '../../src/modules/account/account.repos
 import { createAccountService } from '../../src/modules/account/account.service.ts';
 import { hashPassword, verifyPassword } from '../../src/modules/auth/password.ts';
 import {
-  PASSWORD,
   addMember,
+  type AppDatabase,
   browser,
+  type Browser,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  inUserContext,
+  type FixtureDatabase,
+  PASSWORD,
+  type RegisteredOwner,
   registerOwner,
   sessionCookieFrom,
   signIn,
-  type Browser,
-  type RegisteredOwner,
 } from './helpers.ts';
 
 const CHROME_WINDOWS =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36';
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let built: ReturnType<typeof buildIntegrationApp>;
 
 beforeAll(() => {
-  db = createTestDb();
-  built = buildIntegrationApp(db);
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  built = buildIntegrationApp(appDb);
 });
 
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 function problemCode(res: request.Response): string {
@@ -546,7 +553,7 @@ describe('session-management races', () => {
 
 describe('account rate limits', () => {
   it('limit account writes per user and per IP with 429 problems', async () => {
-    const limited = buildIntegrationApp(db, { RATE_LIMIT_ACCOUNT_PER_15_MINUTES: '2' });
+    const limited = buildIntegrationApp(appDb, { RATE_LIMIT_ACCOUNT_PER_15_MINUTES: '2' });
     const owner = await registerOwner(limited.app, 'limited');
     await owner.client.patch('/api/v1/account/profile', { name: 'One' }).expect(200);
     await owner.client.post('/api/v1/account/sessions/revoke-others').expect(200);
@@ -901,10 +908,10 @@ describe('password change races and atomicity', () => {
             : value;
         },
       });
-    const failing = bind(db, (key) =>
+    const failing = bind(appDb, (key) =>
       key === '$transaction'
         ? (fn: (tx: TransactionClient) => Promise<unknown>) =>
-            db.$transaction((tx) =>
+            appDb.$transaction((tx) =>
               fn(
                 bind(tx, (txKey) =>
                   txKey === 'session'
@@ -929,16 +936,19 @@ describe('password change races and atomicity', () => {
         sessionSecret: built.env.SESSION_SECRET,
       },
     });
+    // In the user context requireAuth gives the /account routes.
     await expect(
-      service.changePassword(
-        {
-          sessionId,
-          user: { id: user.id, name: user.name, email: user.email },
-          activeOrganizationId: session.activeOrganizationId,
-          expiresAt: session.expiresAt,
-        },
-        changeBody,
-        { requestId: 'atomicity-test', ipAddress: undefined, userAgent: undefined },
+      inUserContext(user.id, () =>
+        service.changePassword(
+          {
+            sessionId,
+            user: { id: user.id, name: user.name, email: user.email },
+            activeOrganizationId: session.activeOrganizationId,
+            expiresAt: session.expiresAt,
+          },
+          changeBody,
+          { requestId: 'atomicity-test', ipAddress: undefined, userAgent: undefined },
+        ),
       ),
     ).rejects.toThrow('simulated insert failure');
 
@@ -956,7 +966,7 @@ describe('password change races and atomicity', () => {
 
 describe('password change rate limits', () => {
   it('limit failed attempts per user and IP at the sign-in budget', async () => {
-    const limited = buildIntegrationApp(db, { RATE_LIMIT_AUTH_PER_15_MINUTES: '2' });
+    const limited = buildIntegrationApp(appDb, { RATE_LIMIT_AUTH_PER_15_MINUTES: '2' });
     const owner = await registerOwner(limited.app, 'pw-limited');
     const wrong = { currentPassword: 'wrong guess number', newPassword: NEW_PASSWORD };
     await owner.client.post('/api/v1/account/password', wrong).expect(400);
@@ -970,7 +980,7 @@ describe('password change rate limits', () => {
   });
 
   it('apply the account write budget to every attempt', async () => {
-    const limited = buildIntegrationApp(db, { RATE_LIMIT_ACCOUNT_PER_15_MINUTES: '1' });
+    const limited = buildIntegrationApp(appDb, { RATE_LIMIT_ACCOUNT_PER_15_MINUTES: '1' });
     const owner = await registerOwner(limited.app, 'pw-writes');
     await owner.client.post('/api/v1/account/password', {}).expect(400);
     const blocked = await owner.client.post('/api/v1/account/password', changeBody);

@@ -1,4 +1,4 @@
-import type { Database, Role } from '@pulsedesk/db';
+import type { Role } from '@pulsedesk/db';
 import { DEFAULT_SLA_TARGETS, problemDetailsSchema } from '@pulsedesk/shared';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -7,21 +7,25 @@ import { createLogger } from '../../src/lib/logger.ts';
 import { WEB_ORIGIN, captureLogs, registeredRoutes, testEnv, type Method } from '../helpers.ts';
 import {
   addMember,
+  type AppDatabase,
+  type Browser,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  type FixtureDatabase,
+  type RegisteredOwner,
   registerOwner,
   signIn,
   testDatabaseUrl,
-  type Browser,
-  type RegisteredOwner,
 } from './helpers.ts';
 
 // A systematic check of every state-changing endpoint: who may call it, and that IDs from
 // another organization can't be used to write there. Adding a write route without adding
 // it here fails the coverage test below.
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let app: ReturnType<typeof buildIntegrationApp>['app'];
 
 type Tenant = { owner: RegisteredOwner; clients: Record<Role, Browser> };
@@ -270,8 +274,9 @@ async function tenant(label: string): Promise<Tenant> {
 }
 
 beforeAll(async () => {
-  db = createTestDb();
-  app = buildIntegrationApp(db).app;
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  app = buildIntegrationApp(appDb).app;
   a = await tenant('authz-a');
   b = await tenant('authz-b');
 }, 120_000);
@@ -279,6 +284,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 const label = (route: WriteRoute) => `${route.method.toUpperCase()} ${route.pattern}`;

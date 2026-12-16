@@ -1,4 +1,4 @@
-import type { Database, TicketStatus } from '@pulsedesk/db';
+import type { TicketStatus } from '@pulsedesk/db';
 import {
   authSessionSchema,
   customerListResponseSchema,
@@ -16,16 +16,20 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WEB_ORIGIN } from '../helpers.ts';
 import {
   addMember,
+  type AppDatabase,
+  type Browser,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  type FixtureDatabase,
+  type RegisteredOwner,
   registerOwner,
   signIn,
-  type Browser,
-  type RegisteredOwner,
 } from './helpers.ts';
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let app: ReturnType<typeof buildIntegrationApp>['app'];
 
 type Tenant = {
@@ -88,8 +92,9 @@ async function ticket(
 }
 
 beforeAll(async () => {
-  db = createTestDb();
-  app = buildIntegrationApp(db).app;
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  app = buildIntegrationApp(appDb).app;
   nextNumber = {};
   a = await tenant('dir-a', [
     ['ada@example.com', 'Ada Lovelace'],
@@ -122,6 +127,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 const problemOf = (body: unknown) => problemDetailsSchema.parse(body);

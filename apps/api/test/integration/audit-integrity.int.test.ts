@@ -1,28 +1,33 @@
 import { randomUUID } from 'node:crypto';
-import type { Database } from '@pulsedesk/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
-  PASSWORD,
+  type AppDatabase,
   buildIntegrationApp,
   cleanupTestData,
-  createOwnerTestDb,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  inTenantOf,
+  type FixtureDatabase,
+  PASSWORD,
   registerOwner,
   testDatabaseUrl,
   testOwnerDatabaseUrl,
 } from './helpers.ts';
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let built: ReturnType<typeof buildIntegrationApp>;
 
 beforeAll(() => {
-  db = createTestDb();
-  built = buildIntegrationApp(db);
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  built = buildIntegrationApp(appDb);
 });
 
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 const APPEND_ONLY = /append-only|go only with their organization/;
@@ -53,21 +58,29 @@ describe('the audit log is append-only', () => {
     const org = await registerOwner(built.app, 'audit-update');
     const entry = await auditEntry(org.organizationId, org.userId);
     await expect(
-      db.auditLog.updateMany({
-        where: { id: entry.id, organizationId: org.organizationId },
-        data: { action: 'tag.deleted' },
-      }),
+      inTenantOf(org, () =>
+        appDb.auditLog.updateMany({
+          where: { id: entry.id, organizationId: org.organizationId },
+          data: { action: 'tag.deleted' },
+        }),
+      ),
     ).rejects.toThrow(APPEND_ONLY);
     await expect(
-      db.$executeRaw`UPDATE "AuditLog" SET "metadata" = '{}' WHERE "id" = ${entry.id}::uuid`,
+      inTenantOf(
+        org,
+        () =>
+          appDb.$executeRaw`UPDATE "AuditLog" SET "metadata" = '{}' WHERE "id" = ${entry.id}::uuid`,
+      ),
     ).rejects.toThrow(APPEND_ONLY);
     // Clearing the actor by hand is an update too, unless every other column is unchanged:
     // this one also edits the IP, so it is refused.
     await expect(
-      db.auditLog.updateMany({
-        where: { id: entry.id, organizationId: org.organizationId },
-        data: { actorUserId: null, ipAddress: '198.51.100.1' },
-      }),
+      inTenantOf(org, () =>
+        appDb.auditLog.updateMany({
+          where: { id: entry.id, organizationId: org.organizationId },
+          data: { actorUserId: null, ipAddress: '198.51.100.1' },
+        }),
+      ),
     ).rejects.toThrow(APPEND_ONLY);
     expect(await readEntry(entry.id, org.organizationId)).toEqual(entry);
   });
@@ -76,13 +89,19 @@ describe('the audit log is append-only', () => {
     const org = await registerOwner(built.app, 'audit-actor-direct');
     const entry = await auditEntry(org.organizationId, org.userId);
     await expect(
-      db.auditLog.updateMany({
-        where: { id: entry.id, organizationId: org.organizationId },
-        data: { actorUserId: null },
-      }),
+      inTenantOf(org, () =>
+        appDb.auditLog.updateMany({
+          where: { id: entry.id, organizationId: org.organizationId },
+          data: { actorUserId: null },
+        }),
+      ),
     ).rejects.toThrow(APPEND_ONLY);
     await expect(
-      db.$executeRaw`UPDATE "AuditLog" SET "actorUserId" = NULL WHERE "id" = ${entry.id}::uuid`,
+      inTenantOf(
+        org,
+        () =>
+          appDb.$executeRaw`UPDATE "AuditLog" SET "actorUserId" = NULL WHERE "id" = ${entry.id}::uuid`,
+      ),
     ).rejects.toThrow(APPEND_ONLY);
     expect(await readEntry(entry.id, org.organizationId)).toEqual(entry);
   });
@@ -91,13 +110,20 @@ describe('the audit log is append-only', () => {
     const org = await registerOwner(built.app, 'audit-delete');
     const entry = await auditEntry(org.organizationId, org.userId);
     await expect(
-      db.auditLog.deleteMany({ where: { id: entry.id, organizationId: org.organizationId } }),
+      inTenantOf(org, () =>
+        appDb.auditLog.deleteMany({ where: { id: entry.id, organizationId: org.organizationId } }),
+      ),
     ).rejects.toThrow(APPEND_ONLY);
     await expect(
-      db.$executeRaw`DELETE FROM "AuditLog" WHERE "id" = ${entry.id}::uuid`,
+      inTenantOf(
+        org,
+        () => appDb.$executeRaw`DELETE FROM "AuditLog" WHERE "id" = ${entry.id}::uuid`,
+      ),
     ).rejects.toThrow(APPEND_ONLY);
     await expect(
-      db.auditLog.deleteMany({ where: { organizationId: org.organizationId } }),
+      inTenantOf(org, () =>
+        appDb.auditLog.deleteMany({ where: { organizationId: org.organizationId } }),
+      ),
     ).rejects.toThrow(APPEND_ONLY);
     expect(await readEntry(entry.id, org.organizationId)).toEqual(entry);
   });
@@ -105,7 +131,7 @@ describe('the audit log is append-only', () => {
   // TRUNCATE needs the TRUNCATE privilege, which only the owner holds: the trigger is the
   // last line for a privileged role, and the runtime role never gets that far.
   it('refuses TRUNCATE, even by the owner', async () => {
-    const owner = createOwnerTestDb();
+    const owner = createFixtureTestDb();
     try {
       await expect(owner.$executeRaw`TRUNCATE "AuditLog"`).rejects.toThrow(APPEND_ONLY);
       await expect(owner.$executeRaw`TRUNCATE "OrganizationDeletion"`).rejects.toThrow(APPEND_ONLY);
@@ -117,10 +143,14 @@ describe('the audit log is append-only', () => {
   it.skipIf(testDatabaseUrl() === testOwnerDatabaseUrl())(
     'denies TRUNCATE to the runtime role outright',
     async () => {
-      await expect(db.$executeRaw`TRUNCATE "AuditLog"`).rejects.toThrow(/permission denied/);
-      await expect(db.$executeRaw`TRUNCATE "OrganizationDeletion"`).rejects.toThrow(
-        /permission denied/,
-      );
+      // Raw SQL needs a context under enforcement: any organization's will do.
+      const tenant = { organizationId: randomUUID(), userId: null };
+      await expect(
+        inTenantOf(tenant, () => appDb.$executeRaw`TRUNCATE "AuditLog"`),
+      ).rejects.toThrow(/permission denied/);
+      await expect(
+        inTenantOf(tenant, () => appDb.$executeRaw`TRUNCATE "OrganizationDeletion"`),
+      ).rejects.toThrow(/permission denied/);
     },
   );
 
@@ -179,11 +209,13 @@ describe('organization deletion with an append-only audit log', () => {
     );
 
     await expect(
-      db.organizationDeletion.update({ where: { id: tombstone!.id }, data: { slug: 'x' } }),
+      inTenantOf(org, () =>
+        appDb.organizationDeletion.update({ where: { id: tombstone!.id }, data: { slug: 'x' } }),
+      ),
     ).rejects.toThrow(APPEND_ONLY);
-    await expect(db.organizationDeletion.delete({ where: { id: tombstone!.id } })).rejects.toThrow(
-      APPEND_ONLY,
-    );
+    await expect(
+      inTenantOf(org, () => appDb.organizationDeletion.delete({ where: { id: tombstone!.id } })),
+    ).rejects.toThrow(APPEND_ONLY);
   });
 
   it('writes no tombstone when the deletion is refused', async () => {

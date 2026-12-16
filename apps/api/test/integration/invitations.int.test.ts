@@ -1,4 +1,3 @@
-import type { Database } from '@pulsedesk/db';
 import {
   authSessionSchema,
   createInvitationResponseSchema,
@@ -10,18 +9,21 @@ import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { hashInvitationToken } from '../../src/modules/invitations/invitation-token.ts';
 import {
-  PASSWORD,
   addMember,
+  type AppDatabase,
   browser,
+  type Browser,
   buildIntegrationApp,
   cleanupTestData,
-  createTestDb,
+  createAppTestDb,
+  createFixtureTestDb,
+  type FixtureDatabase,
+  PASSWORD,
+  type RegisteredOwner,
   registerOwner,
   sessionCookieFrom,
   signIn,
   uniqueEmail,
-  type Browser,
-  type RegisteredOwner,
 } from './helpers.ts';
 
 // Invitations against real PostgreSQL through the full app: token hashing, the one-open-
@@ -29,7 +31,8 @@ import {
 // row locks against races, role rules, tenant isolation, audit entries, and the existing
 // member endpoints for changes to one's own membership.
 
-let db: Database;
+let db: FixtureDatabase;
+let appDb: AppDatabase;
 let built: ReturnType<typeof buildIntegrationApp>;
 let app: ReturnType<typeof buildIntegrationApp>['app'];
 let orgA: RegisteredOwner;
@@ -71,8 +74,9 @@ async function membershipCount(organizationId: string, email: string) {
 const existingUser = (label: string) => registerOwner(app, label);
 
 beforeAll(async () => {
-  db = createTestDb();
-  built = buildIntegrationApp(db);
+  db = createFixtureTestDb();
+  appDb = createAppTestDb();
+  built = buildIntegrationApp(appDb);
   app = built.app;
   orgA = await registerOwner(app, 'invite-a');
   orgB = await registerOwner(app, 'invite-b');
@@ -86,6 +90,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await cleanupTestData(db);
   await db.$disconnect();
+  await appDb.$disconnect();
 });
 
 describe('creating invitations', () => {
@@ -455,7 +460,7 @@ describe('the invitation link, continued', () => {
   });
 
   it('rate limits failed uses of links per IP, not successful ones', async () => {
-    const limited = buildIntegrationApp(db, { RATE_LIMIT_AUTH_PER_15_MINUTES: '3' }).app;
+    const limited = buildIntegrationApp(appDb, { RATE_LIMIT_AUTH_PER_15_MINUTES: '3' }).app;
     const { token } = await invite(orgA.client, uniqueEmail('limited'));
     const previewOn = (value: string) =>
       browser(limited).post('/api/v1/invitations/preview', { token: value });
