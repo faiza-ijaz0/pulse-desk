@@ -92,7 +92,7 @@ function ticket(overrides: Partial<FakeTicket> = {}): FakeTicket {
   sequence++;
   return {
     id: `00000000-0000-4000-8000-${String(sequence).padStart(12, '0')}`,
-    organizationId: 'org-a',
+    organizationId: '0a000000-0000-4000-8000-00000000000a',
     status: 'SOLVED',
     solvedAt: at(0),
     closedAt: null,
@@ -206,7 +206,7 @@ describe('auto-close service', () => {
     expect(events).toEqual([
       {
         ticketId: due.id,
-        organizationId: 'org-a',
+        organizationId: '0a000000-0000-4000-8000-00000000000a',
         data: { from: 'SOLVED', to: 'CLOSED' },
         at: at(60),
       },
@@ -238,29 +238,38 @@ describe('auto-close service', () => {
 
   it('re-reads the settings: auto-close switched off in the meantime closes nothing', async () => {
     const t = ticket();
-    const settings = { 'org-a': { ...ON } };
+    const settings = { '0a000000-0000-4000-8000-00000000000a': { ...ON } };
     const { repository } = fakeRepository([t], {
       settings,
-      beforeLock: () => (settings['org-a'].autoCloseEnabled = false),
+      beforeLock: () => (settings['0a000000-0000-4000-8000-00000000000a'].autoCloseEnabled = false),
     });
     expect(await service(repository, at(60)).sweep()).toMatchObject({ closed: 0, unchanged: 1 });
     expect(t.status).toBe('SOLVED');
   });
 
   it('applies each organization’s own setting', async () => {
-    const inA = ticket({ organizationId: 'org-a' });
-    const inB = ticket({ organizationId: 'org-b' });
-    const offInC = ticket({ organizationId: 'org-c' });
+    const inA = ticket({ organizationId: '0a000000-0000-4000-8000-00000000000a' });
+    const inB = ticket({ organizationId: '0b000000-0000-4000-8000-00000000000b' });
+    const offInC = ticket({ organizationId: '0c000000-0000-4000-8000-00000000000c' });
     const { repository, events } = fakeRepository([inA, inB, offInC], {
       settings: {
-        'org-a': { autoCloseEnabled: true, autoCloseAfterMinutes: 60 },
-        'org-b': { autoCloseEnabled: true, autoCloseAfterMinutes: 120 },
-        'org-c': { autoCloseEnabled: false, autoCloseAfterMinutes: 1 },
+        '0a000000-0000-4000-8000-00000000000a': {
+          autoCloseEnabled: true,
+          autoCloseAfterMinutes: 60,
+        },
+        '0b000000-0000-4000-8000-00000000000b': {
+          autoCloseEnabled: true,
+          autoCloseAfterMinutes: 120,
+        },
+        '0c000000-0000-4000-8000-00000000000c': {
+          autoCloseEnabled: false,
+          autoCloseAfterMinutes: 1,
+        },
       },
     });
     await service(repository, at(60)).sweep();
     expect([inA.status, inB.status, offInC.status]).toEqual(['CLOSED', 'SOLVED', 'SOLVED']);
-    expect(events.map((e) => e.organizationId)).toEqual(['org-a']);
+    expect(events.map((e) => e.organizationId)).toEqual(['0a000000-0000-4000-8000-00000000000a']);
   });
 
   it('skips a ticket another transaction holds, and closes it on a later run', async () => {
@@ -313,7 +322,7 @@ describe('auto-close service', () => {
     expect(logs.lines.find((l) => l.msg === 'Auto-close could not process a ticket')).toMatchObject(
       {
         ticketId: broken.id,
-        organizationId: 'org-a',
+        organizationId: '0a000000-0000-4000-8000-00000000000a',
       },
     );
   });

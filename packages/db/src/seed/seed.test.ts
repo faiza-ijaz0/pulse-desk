@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import type { Database } from '../client.ts';
+import { currentDbContext, dbContext, runWithDbContext } from '../db-context.ts';
 import { SEED_ORGANIZATIONS } from './data.ts';
 import { seedDatabase } from './seed.ts';
 
@@ -142,5 +143,33 @@ describe('development seed: the SLA pause gate (M9)', () => {
     await seed(db);
     expect(calls.filter((c) => /SlaPauseGate/i.test(c.model))).toEqual([]);
     expect(calls.filter((c) => c.sql && /UPDATE|INSERT/i.test(c.sql))).toEqual([]);
+  });
+});
+
+describe('development seed: database context (Phase 3, M2.5)', () => {
+  it('runs its one transaction as the system operation seed, and leaves no context behind', async () => {
+    const { db } = recordingDatabase();
+    const seen: string[] = [];
+    type Transactional = {
+      $transaction(fn: (t: unknown) => Promise<unknown>, opts: unknown): Promise<unknown>;
+    };
+    const inner = db as unknown as Transactional;
+    const scoped = {
+      $transaction: (fn: (t: unknown) => Promise<unknown>, opts: unknown) => {
+        const c = currentDbContext();
+        seen.push(c.kind === 'system' ? `system:${c.operation}` : c.kind);
+        return inner.$transaction(fn, opts);
+      },
+    } as unknown as Database;
+    await seed(scoped);
+    expect(seen).toEqual(['system:seed']);
+    expect(currentDbContext().kind).toBe('none');
+  });
+
+  it('refuses to run inside a tenant context: the seed never inherits a tenant scope', async () => {
+    const { db } = recordingDatabase();
+    await expect(
+      runWithDbContext(dbContext.tenant(randomUUID(), null), () => seed(db)),
+    ).rejects.toThrow(/tenant context cannot switch to a system context/);
   });
 });

@@ -1,3 +1,4 @@
+import { dbContext, runWithDbContext } from '@pulsedesk/db';
 import { endPause } from '@pulsedesk/shared';
 import type { Logger } from '../../lib/logger.ts';
 import type { Clock } from '../../lib/clock.ts';
@@ -161,7 +162,19 @@ export function createSlaPauseGateService({
     }
   }
 
-  return { activate, deactivate, checkInvariants, runStartupAction };
+  /**
+   * Every entry point runs as the system operation `sla-pause-gate` (Phase 3, M2.5): the gate
+   * locks the Ticket table and stamps or ends pauses across all organizations. Under RLS
+   * (M3) these cross-tenant writes need narrowly scoped SECURITY DEFINER functions (D5).
+   */
+  const asGate = <T>(fn: () => Promise<T>) =>
+    runWithDbContext(dbContext.system('sla-pause-gate'), fn);
+  return {
+    activate: () => asGate(activate),
+    deactivate: () => asGate(deactivate),
+    checkInvariants: () => asGate(checkInvariants),
+    runStartupAction: (action: SlaPauseGateAction) => asGate(() => runStartupAction(action)),
+  };
 }
 
 export type SlaPauseGateService = ReturnType<typeof createSlaPauseGateService>;

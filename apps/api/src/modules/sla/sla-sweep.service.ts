@@ -1,4 +1,9 @@
-import { databaseUnavailableCode, prismaErrorCode } from '@pulsedesk/db';
+import {
+  databaseUnavailableCode,
+  dbContext,
+  prismaErrorCode,
+  runWithDbContext,
+} from '@pulsedesk/db';
 import { evaluateSla, type SlaTicketState } from '@pulsedesk/shared';
 import type { Clock } from '../../lib/clock.ts';
 import type { TimeSource } from '../../lib/db-time.ts';
@@ -112,83 +117,97 @@ export function createSlaSweepService({
     candidate: SweepCandidate,
     now: Date,
   ): Promise<SlaSweepTarget[] | null> {
-    return repository.withLockedTicket(candidate, async (scope) => {
-      const recorded: SlaSweepTarget[] = [];
-      for (const breach of breachesToRecord(scope.ticket, now)) {
-        // An event without its marker (a manual repair, say) only gets the marker: never a
-        // second event, which the unique index would refuse anyway.
-        if (!(await scope.hasBreachEvent(breach.type))) {
-          await scope.addBreachEvent(breach.type, breach.dueAt, now);
+    // The ticket's own organization, from the discovered row; withLockedTicket re-reads and
+    // locks that row by (organizationId, id), so a stale or wrong pair finds nothing.
+    const tenant = dbContext.tenant(candidate.organizationId, null);
+    return runWithDbContext(tenant, () =>
+      repository.withLockedTicket(candidate, async (scope) => {
+        const recorded: SlaSweepTarget[] = [];
+        for (const breach of breachesToRecord(scope.ticket, now)) {
+          // An event without its marker (a manual repair, say) only gets the marker: never a
+          // second event, which the unique index would refuse anyway.
+          if (!(await scope.hasBreachEvent(breach.type))) {
+            await scope.addBreachEvent(breach.type, breach.dueAt, now);
+          }
+          if (await scope.markBreached(breach.target, now)) recorded.push(breach.target);
         }
-        if (await scope.markBreached(breach.target, now)) recorded.push(breach.target);
-      }
-      return recorded;
-    });
+        return recorded;
+      }),
+    );
   }
 
   return {
-    async sweep({ shouldStop = () => false }: SweepOptions = {}): Promise<SlaSweepResult> {
-      const startedAt = performance.now();
-      // One "now" per run: every ticket in it is judged against the same moment.
-      const now = timeSource ? await timeSource.now() : clock.now();
-      const result: SlaSweepResult = {
-        checked: 0,
-        recorded: { firstResponse: 0, resolution: 0 },
-        skipped: 0,
-        failed: 0,
-        truncated: false,
-        stopped: false,
-        durationMs: 0,
-      };
+    /**
+     * Discovery (the time and the candidates, across organizations) runs as the system
+     * operation `sla-sweep-discovery`; each ticket's locked work in that ticket's tenant context
+     * (Phase 3, M2.5). A ticket whose context can't be made fails alone, like any other error.
+     */
+    sweep(options: SweepOptions = {}): Promise<SlaSweepResult> {
+      return runWithDbContext(dbContext.system('sla-sweep-discovery'), () => sweepAll(options));
+    },
+  };
 
-      sweeping: for (const target of TARGETS) {
-        let after: SweepCursor | null = null;
-        for (let batch = 0; ; batch++) {
-          if (batch === maxBatchesPerTarget) {
-            result.truncated = true;
-            break;
-          }
+  async function sweepAll({ shouldStop = () => false }: SweepOptions): Promise<SlaSweepResult> {
+    const startedAt = performance.now();
+    // One "now" per run: every ticket in it is judged against the same moment.
+    const now = timeSource ? await timeSource.now() : clock.now();
+    const result: SlaSweepResult = {
+      checked: 0,
+      recorded: { firstResponse: 0, resolution: 0 },
+      skipped: 0,
+      failed: 0,
+      truncated: false,
+      stopped: false,
+      durationMs: 0,
+    };
+
+    sweeping: for (const target of TARGETS) {
+      let after: SweepCursor | null = null;
+      for (let batch = 0; ; batch++) {
+        if (batch === maxBatchesPerTarget) {
+          result.truncated = true;
+          break;
+        }
+        if (shouldStop()) {
+          result.stopped = true;
+          break sweeping;
+        }
+        const candidates = await repository.findCandidates(target, now, after, batchSize);
+        for (const candidate of candidates) {
           if (shouldStop()) {
             result.stopped = true;
             break sweeping;
           }
-          const candidates = await repository.findCandidates(target, now, after, batchSize);
-          for (const candidate of candidates) {
-            if (shouldStop()) {
-              result.stopped = true;
-              break sweeping;
-            }
-            result.checked++;
-            try {
-              const recorded = await recordBreaches(candidate, now);
-              if (recorded === null) result.skipped++;
-              else for (const t of recorded) result.recorded[t]++;
-            } catch (error) {
-              // An outage fails every ticket alike: end the run and let the scheduler report it.
-              if (databaseUnavailableCode(error) !== undefined) throw error;
-              result.failed++;
-              logger.warn(
-                {
-                  err: error,
-                  errorCode: prismaErrorCode(error) ?? 'UNHANDLED',
-                  organizationId: candidate.organizationId,
-                  ticketId: candidate.id,
-                  target,
-                },
-                'SLA sweep could not process a ticket',
-              );
-            }
+          result.checked++;
+          try {
+            const recorded = await recordBreaches(candidate, now);
+            if (recorded === null) result.skipped++;
+            else for (const t of recorded) result.recorded[t]++;
+          } catch (error) {
+            // An outage fails every ticket alike: end the run and let the scheduler report it.
+            if (databaseUnavailableCode(error) !== undefined) throw error;
+            result.failed++;
+            logger.warn(
+              {
+                err: error,
+                errorCode: prismaErrorCode(error) ?? 'UNHANDLED',
+                organizationId: candidate.organizationId,
+                ticketId: candidate.id,
+                target,
+              },
+              'SLA sweep could not process a ticket',
+            );
           }
-          const last = candidates.at(-1);
-          if (candidates.length < batchSize || !last) break;
-          after = last;
         }
+        const last = candidates.at(-1);
+        if (candidates.length < batchSize || !last) break;
+        after = last;
       }
+    }
 
-      result.durationMs = Math.round(performance.now() - startedAt);
-      return result;
-    },
-  };
+    result.durationMs = Math.round(performance.now() - startedAt);
+    return result;
+  }
 }
 
 export type SlaSweepService = ReturnType<typeof createSlaSweepService>;

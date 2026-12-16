@@ -1,3 +1,4 @@
+import { dbContext, runWithDbContext, type Database } from '@pulsedesk/db';
 import type { HealthResponse, ReadinessResponse } from '@pulsedesk/shared';
 import type { Clock } from '../../lib/clock.ts';
 import type { Logger } from '../../lib/logger.ts';
@@ -46,3 +47,11 @@ export function createReadinessService(deps: {
 }
 
 export type ReadinessService = ReturnType<typeof createReadinessService>;
+
+/**
+ * GET /health/ready's database check: `SELECT 1`, as the allowlisted system operation
+ * `health` (raw SQL needs a context; this one touches no tenant data).
+ */
+export function databaseReadinessCheck(db: Pick<Database, '$queryRaw'>) {
+  return () => runWithDbContext(dbContext.system('health'), () => db.$queryRaw`SELECT 1`);
+}

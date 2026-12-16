@@ -1,3 +1,4 @@
+import { dbContext, runWithDbContext } from '@pulsedesk/db';
 import type { Clock } from '../../lib/clock.ts';
 import type { PeriodicRunOptions } from '../../lib/periodic-job.ts';
 import type {
@@ -61,37 +62,42 @@ export function createSessionCleanupService({
   maxBatches?: number;
 }) {
   return {
-    async cleanup(options: PeriodicRunOptions): Promise<SessionCleanupResult> {
-      const started = clock.now();
-      // One set of cutoffs per run, so batches agree on what "ended long enough" means.
-      const cutoffs = sessionCleanupCutoffs(started, { retentionDays, idleTimeoutMinutes });
-      let deleted = 0;
-      let batches = 0;
-      let truncated = false;
-      let stopped = false;
-      for (;;) {
-        if (options.shouldStop()) {
-          stopped = true;
-          break;
-        }
-        if (batches === maxBatches) {
-          truncated = true;
-          break;
-        }
-        const count = await repository.deleteEndedBatch(cutoffs, batchSize);
-        batches++;
-        deleted += count;
-        if (count < batchSize) break;
-      }
-      return {
-        deleted,
-        batches,
-        truncated,
-        stopped,
-        durationMs: clock.now().getTime() - started.getTime(),
-      };
+    /** Runs as the system operation `session-cleanup`: sessions are not tenant data. */
+    cleanup(options: PeriodicRunOptions): Promise<SessionCleanupResult> {
+      return runWithDbContext(dbContext.system('session-cleanup'), () => cleanupAll(options));
     },
   };
+
+  async function cleanupAll(options: PeriodicRunOptions): Promise<SessionCleanupResult> {
+    const started = clock.now();
+    // One set of cutoffs per run, so batches agree on what "ended long enough" means.
+    const cutoffs = sessionCleanupCutoffs(started, { retentionDays, idleTimeoutMinutes });
+    let deleted = 0;
+    let batches = 0;
+    let truncated = false;
+    let stopped = false;
+    for (;;) {
+      if (options.shouldStop()) {
+        stopped = true;
+        break;
+      }
+      if (batches === maxBatches) {
+        truncated = true;
+        break;
+      }
+      const count = await repository.deleteEndedBatch(cutoffs, batchSize);
+      batches++;
+      deleted += count;
+      if (count < batchSize) break;
+    }
+    return {
+      deleted,
+      batches,
+      truncated,
+      stopped,
+      durationMs: clock.now().getTime() - started.getTime(),
+    };
+  }
 }
 
 export type SessionCleanupService = ReturnType<typeof createSessionCleanupService>;

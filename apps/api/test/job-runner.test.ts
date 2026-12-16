@@ -1,4 +1,4 @@
-import { Prisma } from '@pulsedesk/db';
+import { Prisma, currentDbContext, dbContext, runWithDbContext } from '@pulsedesk/db';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLogger } from '../src/lib/logger.ts';
 import type { PeriodicRunOptions } from '../src/lib/periodic-job.ts';
@@ -10,7 +10,12 @@ import {
   type DurableJobDefinition,
   type JobRunReport,
 } from '../src/lib/jobs/job-runner.ts';
-import type { ClaimResult, FinishInput, JobStore } from '../src/lib/jobs/job.repository.ts';
+import {
+  asJobsOperation,
+  type ClaimResult,
+  type FinishInput,
+  type JobStore,
+} from '../src/lib/jobs/job.repository.ts';
 import { captureLogs } from './helpers.ts';
 
 // The durable runner against an in-memory store with the repository's lease rules, under fake
@@ -635,5 +640,67 @@ describe('durable job runner', () => {
     expect(runs).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(10 * INTERVAL);
     expect(fake.reads).toHaveLength(1);
+  });
+});
+
+describe('database context of the durable runner (Phase 3, M2.5)', () => {
+  const contextName = () => {
+    const c = currentDbContext();
+    return c.kind === 'system' ? `system:${c.operation}` : c.kind;
+  };
+
+  it('store calls run as jobs; each job body starts with no context and enters its own', async () => {
+    const fake = fakeStore(['sla-sweep', 'session-cleanup']);
+    const storeCalls: string[] = [];
+    // The in-memory store, behind the real per-call wrapper of createJobRepository.
+    const recording = Object.fromEntries(
+      Object.entries(fake.store).map(([name, method]) => [
+        name,
+        (...args: unknown[]) => {
+          storeCalls.push(`${name} ${contextName()}`);
+          return (method as (...a: unknown[]) => unknown)(...args);
+        },
+      ]),
+    ) as JobStore;
+    const bodies: string[] = [];
+    const job = (
+      name: string,
+      operation: 'sla-sweep-discovery' | 'session-cleanup',
+    ): DurableJobDefinition => ({
+      name,
+      label: name,
+      intervalMs: INTERVAL,
+      run: async () => {
+        bodies.push(`${name} starts in ${contextName()}`);
+        const inside = await runWithDbContext(dbContext.system(operation), async () => {
+          await Promise.resolve();
+          return contextName();
+        });
+        bodies.push(`${name} works in ${inside}`);
+        bodies.push(`${name} ends in ${contextName()}`);
+        return { fields: {}, notable: false };
+      },
+    });
+    const r = runner(asJobsOperation(recording), [
+      job('sla-sweep', 'sla-sweep-discovery'),
+      job('session-cleanup', 'session-cleanup'),
+    ]);
+    r.start();
+    await vi.advanceTimersByTimeAsync(FIRST_TICK);
+    await vi.advanceTimersByTimeAsync(0);
+    expect([...bodies].sort()).toEqual([
+      'session-cleanup ends in none',
+      'session-cleanup starts in none',
+      'session-cleanup works in system:session-cleanup',
+      'sla-sweep ends in none',
+      'sla-sweep starts in none',
+      'sla-sweep works in system:sla-sweep-discovery',
+    ]);
+    const methods = new Set(storeCalls.map((c) => c.split(' ')[0]));
+    expect(methods).toEqual(new Set(['readSchedules', 'claim', 'finish']));
+    expect(storeCalls.every((c) => c.endsWith(' system:jobs'))).toBe(true);
+    expect(fake.finished.map((f) => f.outcome)).toEqual(['succeeded', 'succeeded']);
+    await r.stop();
+    expect(currentDbContext().kind).toBe('none');
   });
 });

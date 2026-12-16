@@ -1,5 +1,6 @@
 import { DEFAULT_SLA_POLICY_NAME, DEFAULT_SLA_TARGETS } from '@pulsedesk/shared';
 import { runTransaction, type Database, type TransactionClient } from '../client.ts';
+import { dbContext, runWithDbContext } from '../db-context.ts';
 import type { TicketPriority } from '../generated/prisma/enums.ts';
 import { SEED_ORGANIZATIONS, SEED_USERS, type SeedOrganization } from './data.ts';
 
@@ -23,52 +24,57 @@ export async function seedDatabase(
 ): Promise<SeedSummary> {
   const now = options.now ?? new Date();
 
-  return runTransaction(
-    db,
-    async (tx) => {
-      // The SLA pause gate (M9) decides whether seeded PENDING tickets carry a pause start.
-      // Lock order as for the gate's activation: the Ticket table first, then the gate row, so
-      // the gate can't change between reading it here and committing the tickets below
-      // (lockSlaPauseGate explains the lock mode).
-      const pausing = (await lockSlaPauseGate(tx)) === 'ACTIVE';
+  // One transaction across every seeded organization: the allowlisted system operation
+  // `seed` (Phase 3, M2.5). Development only (run.ts refuses production); under RLS (M3) it
+  // runs as the owner, as migrations do.
+  return runWithDbContext(dbContext.system('seed'), () =>
+    runTransaction(
+      db,
+      async (tx) => {
+        // The SLA pause gate (M9) decides whether seeded PENDING tickets carry a pause start.
+        // Lock order as for the gate's activation: the Ticket table first, then the gate row, so
+        // the gate can't change between reading it here and committing the tickets below
+        // (lockSlaPauseGate explains the lock mode).
+        const pausing = (await lockSlaPauseGate(tx)) === 'ACTIVE';
 
-      // Organization deletes cascade through every tenant-scoped table.
-      await tx.organization.deleteMany({
-        where: { slug: { in: SEED_ORGANIZATIONS.map((o) => o.slug) } },
-      });
-      await tx.user.deleteMany({ where: { email: { in: SEED_USERS.map((u) => u.email) } } });
-
-      const userIds = new Map<string, string>();
-      for (const user of SEED_USERS) {
-        const created = await tx.user.create({
-          data: {
-            name: user.name,
-            email: user.email,
-            passwordHash: options.passwordHash,
-            emailVerifiedAt: now,
-          },
+        // Organization deletes cascade through every tenant-scoped table.
+        await tx.organization.deleteMany({
+          where: { slug: { in: SEED_ORGANIZATIONS.map((o) => o.slug) } },
         });
-        userIds.set(user.key, created.id);
-      }
+        await tx.user.deleteMany({ where: { email: { in: SEED_USERS.map((u) => u.email) } } });
 
-      let memberships = 0;
-      let tickets = 0;
-      for (const org of SEED_ORGANIZATIONS) {
-        const result = await seedOrganization(tx, org, userIds, now, pausing);
-        memberships += result.memberships;
-        tickets += result.tickets;
-      }
+        const userIds = new Map<string, string>();
+        for (const user of SEED_USERS) {
+          const created = await tx.user.create({
+            data: {
+              name: user.name,
+              email: user.email,
+              passwordHash: options.passwordHash,
+              emailVerifiedAt: now,
+            },
+          });
+          userIds.set(user.key, created.id);
+        }
 
-      return {
-        organizations: SEED_ORGANIZATIONS.length,
-        users: SEED_USERS.length,
-        memberships,
-        tickets,
-      };
-    },
-    // READ COMMITTED, so the gate read after the table lock sees any activation committed
-    // before the lock was granted (the database default, pinned rather than assumed).
-    { timeout: 30_000, isolationLevel: 'ReadCommitted' },
+        let memberships = 0;
+        let tickets = 0;
+        for (const org of SEED_ORGANIZATIONS) {
+          const result = await seedOrganization(tx, org, userIds, now, pausing);
+          memberships += result.memberships;
+          tickets += result.tickets;
+        }
+
+        return {
+          organizations: SEED_ORGANIZATIONS.length,
+          users: SEED_USERS.length,
+          memberships,
+          tickets,
+        };
+      },
+      // READ COMMITTED, so the gate read after the table lock sees any activation committed
+      // before the lock was granted (the database default, pinned rather than assumed).
+      { timeout: 30_000, isolationLevel: 'ReadCommitted' },
+    ),
   );
 }
 

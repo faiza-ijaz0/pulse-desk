@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { createPrismaClient } from '@pulsedesk/db';
+import { createPrismaClient, dbContext, runWithDbContext } from '@pulsedesk/db';
 import { createApiRouter } from './api-router.ts';
 import { createApp } from './app.ts';
 import { parseEnv } from './config/env.ts';
@@ -40,6 +40,7 @@ import {
   summarizeSlaSweep,
 } from './modules/sla/sla-sweep.scheduler.ts';
 import { createSlaSweepService } from './modules/sla/sla-sweep.service.ts';
+import { databaseReadinessCheck } from './modules/health/health.service.ts';
 
 async function main(): Promise<void> {
   loadEnvFile();
@@ -186,7 +187,8 @@ async function main(): Promise<void> {
     db,
     logger,
     clock,
-    jobsStatus: () => jobs.report(),
+    // Explicit system operations (M2.4): the job tables and the readiness probe.
+    jobsStatus: () => runWithDbContext(dbContext.system('jobs'), () => jobs.report()),
   });
   const server = createServer(
     createApp({
@@ -194,7 +196,7 @@ async function main(): Promise<void> {
       logger,
       clock,
       apiRouter,
-      checkDatabase: () => db.$queryRaw`SELECT 1`,
+      checkDatabase: databaseReadinessCheck(db),
     }),
   );
   server.keepAliveTimeout = 65_000; // longer than typical load-balancer idle timeouts

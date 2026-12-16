@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { Prisma, runTransaction, type Database } from '@pulsedesk/db';
+import { Prisma, dbContext, runTransaction, runWithDbContext, type Database } from '@pulsedesk/db';
 import { fromEpochMs } from '../db-time.ts';
 import { withTransactionRetry } from '../transactions.ts';
 import { JobSchemaError, sanitizeErrorCode } from './job-errors.ts';
@@ -158,8 +158,23 @@ function scheduleRow(row: Record<string, unknown>): JobScheduleRow {
   };
 }
 
+/**
+ * Every store call runs as the allowlisted system operation `jobs` (Phase 3, M2.5): the job
+ * tables are system data, read and written across all jobs. One scope per call, never around
+ * the runner itself, so a job body (which enters its own context) starts from none and no
+ * job ever runs in another's context.
+ */
+export function asJobsOperation(store: JobStore): JobStore {
+  const scoped = {} as Record<string, unknown>;
+  for (const [name, method] of Object.entries(store) as [string, (...a: unknown[]) => unknown][]) {
+    scoped[name] = (...args: unknown[]) =>
+      runWithDbContext(dbContext.system('jobs'), () => method(...args));
+  }
+  return scoped as JobStore;
+}
+
 export function createJobRepository(db: Database): JobStore {
-  return {
+  return asJobsOperation({
     async probe({ tableNames = JOB_TABLES } = {}) {
       const names = [...tableNames];
       const tables = await db.$queryRaw<{ relname: string }[]>`
@@ -379,7 +394,7 @@ export function createJobRepository(db: Database): JobStore {
         GROUP BY "jobName", "status"`;
       return rows.map((r) => ({ jobName: r.jobName, status: r.status, count: Number(r.count) }));
     },
-  };
+  });
 }
 
 async function databaseNow(db: Pick<Database, '$queryRaw'>): Promise<Date> {

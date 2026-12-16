@@ -1,4 +1,9 @@
-import { databaseUnavailableCode, prismaErrorCode } from '@pulsedesk/db';
+import {
+  databaseUnavailableCode,
+  dbContext,
+  prismaErrorCode,
+  runWithDbContext,
+} from '@pulsedesk/db';
 import { transitionTicketStatus } from '@pulsedesk/shared';
 import type { Clock } from '../../lib/clock.ts';
 import type { TimeSource } from '../../lib/db-time.ts';
@@ -96,79 +101,93 @@ export function createAutoCloseService({
   maxBatches?: number;
 }) {
   async function closeIfDue(candidate: AutoCloseCandidate, now: Date): Promise<boolean | null> {
-    return repository.withLockedTicket(candidate, async (scope) => {
-      if (autoCloseDecision(scope, now) !== 'close') return false;
-      // The lifecycle has the final say (only the system may close, only from SOLVED).
-      const transition = transitionTicketStatus(scope.ticket, 'CLOSED', 'system', now);
-      if (!transition.ok || !transition.changed) return false;
-      return scope.close(now);
-    });
+    // The ticket's own organization, from the discovered row; withLockedTicket re-reads and
+    // locks that row by (organizationId, id), so a stale or wrong pair finds nothing.
+    const tenant = dbContext.tenant(candidate.organizationId, null);
+    return runWithDbContext(tenant, () =>
+      repository.withLockedTicket(candidate, async (scope) => {
+        if (autoCloseDecision(scope, now) !== 'close') return false;
+        // The lifecycle has the final say (only the system may close, only from SOLVED).
+        const transition = transitionTicketStatus(scope.ticket, 'CLOSED', 'system', now);
+        if (!transition.ok || !transition.changed) return false;
+        return scope.close(now);
+      }),
+    );
   }
 
   return {
-    async sweep({ shouldStop }: Partial<PeriodicRunOptions> = {}): Promise<AutoCloseResult> {
-      const stop = shouldStop ?? (() => false);
-      const startedAt = performance.now();
-      // One "now" per run: every ticket in it is judged against the same moment.
-      const now = timeSource ? await timeSource.now() : clock.now();
-      const result: AutoCloseResult = {
-        checked: 0,
-        closed: 0,
-        skipped: 0,
-        unchanged: 0,
-        failed: 0,
-        truncated: false,
-        stopped: false,
-        durationMs: 0,
-      };
-
-      let after: AutoCloseCursor | null = null;
-      batches: for (let batch = 0; ; batch++) {
-        if (batch === maxBatches) {
-          result.truncated = true;
-          break;
-        }
-        // Before every batch query too: once stopped, the run reads nothing more.
-        if (stop()) {
-          result.stopped = true;
-          break;
-        }
-        const candidates = await repository.findCandidates(now, after, batchSize);
-        for (const candidate of candidates) {
-          if (stop()) {
-            result.stopped = true;
-            break batches;
-          }
-          result.checked++;
-          try {
-            const closed = await closeIfDue(candidate, now);
-            if (closed === null) result.skipped++;
-            else if (closed) result.closed++;
-            else result.unchanged++;
-          } catch (error) {
-            // An outage fails every ticket alike: end the run and let the scheduler report it.
-            if (databaseUnavailableCode(error) !== undefined) throw error;
-            result.failed++;
-            logger.warn(
-              {
-                err: error,
-                errorCode: prismaErrorCode(error) ?? 'UNHANDLED',
-                organizationId: candidate.organizationId,
-                ticketId: candidate.id,
-              },
-              'Auto-close could not process a ticket',
-            );
-          }
-        }
-        const last = candidates.at(-1);
-        if (candidates.length < batchSize || !last) break;
-        after = last;
-      }
-
-      result.durationMs = Math.round(performance.now() - startedAt);
-      return result;
+    /**
+     * Discovery (the time and the candidates, across organizations) runs as the system
+     * operation `auto-close-discovery`; each ticket's locked work in that ticket's tenant
+     * context (Phase 3, M2.5). The organization's auto-close settings are read in it too.
+     */
+    sweep(options: Partial<PeriodicRunOptions> = {}): Promise<AutoCloseResult> {
+      return runWithDbContext(dbContext.system('auto-close-discovery'), () => sweepAll(options));
     },
   };
+
+  async function sweepAll({ shouldStop }: Partial<PeriodicRunOptions>): Promise<AutoCloseResult> {
+    const stop = shouldStop ?? (() => false);
+    const startedAt = performance.now();
+    // One "now" per run: every ticket in it is judged against the same moment.
+    const now = timeSource ? await timeSource.now() : clock.now();
+    const result: AutoCloseResult = {
+      checked: 0,
+      closed: 0,
+      skipped: 0,
+      unchanged: 0,
+      failed: 0,
+      truncated: false,
+      stopped: false,
+      durationMs: 0,
+    };
+
+    let after: AutoCloseCursor | null = null;
+    batches: for (let batch = 0; ; batch++) {
+      if (batch === maxBatches) {
+        result.truncated = true;
+        break;
+      }
+      // Before every batch query too: once stopped, the run reads nothing more.
+      if (stop()) {
+        result.stopped = true;
+        break;
+      }
+      const candidates = await repository.findCandidates(now, after, batchSize);
+      for (const candidate of candidates) {
+        if (stop()) {
+          result.stopped = true;
+          break batches;
+        }
+        result.checked++;
+        try {
+          const closed = await closeIfDue(candidate, now);
+          if (closed === null) result.skipped++;
+          else if (closed) result.closed++;
+          else result.unchanged++;
+        } catch (error) {
+          // An outage fails every ticket alike: end the run and let the scheduler report it.
+          if (databaseUnavailableCode(error) !== undefined) throw error;
+          result.failed++;
+          logger.warn(
+            {
+              err: error,
+              errorCode: prismaErrorCode(error) ?? 'UNHANDLED',
+              organizationId: candidate.organizationId,
+              ticketId: candidate.id,
+            },
+            'Auto-close could not process a ticket',
+          );
+        }
+      }
+      const last = candidates.at(-1);
+      if (candidates.length < batchSize || !last) break;
+      after = last;
+    }
+
+    result.durationMs = Math.round(performance.now() - startedAt);
+    return result;
+  }
 }
 
 export type AutoCloseService = ReturnType<typeof createAutoCloseService>;
