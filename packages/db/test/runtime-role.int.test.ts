@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { assertSafeTestDatabase } from '../src/test-database-target.ts';
+import { applyShadowRls, removeShadowRls } from '../src/testing.ts';
 import { TENANT_TABLES, runtimeConnection, sqlState } from './rls-harness.ts';
 
 /**
@@ -116,8 +118,135 @@ describe.skipIf(!runtime)('the runtime role', () => {
     }
   });
 
-  it.todo('M3: every TENANT_TABLES entry has RLS enabled with a policy on its tenant key');
-  it.todo(
-    'M3: cross-tenant SELECT/INSERT/UPDATE/DELETE fail on each real table, per rls-isolation',
-  );
+  // Phase 3, M2.6 Stage A: the shadow policies (prisma/rls/policies.sql) on the real tables.
+  // rls-policies.int.test.ts has the full matrix; these two pin the contract per table.
+  describe('with the shadow RLS policies applied', () => {
+    const foreign = randomUUID();
+    const user = randomUUID();
+
+    beforeAll(async () => {
+      const owner = new pg.Client({ connectionString: assertSafeTestDatabase(process.env).url });
+      await owner.connect();
+      try {
+        // One organization with a row in every tenant table (the owner bypasses RLS). The IDs
+        // are generated here, so the literals below are safe.
+        const [team, customer, policy, ticket, tag] = [1, 2, 3, 4, 5].map(() => randomUUID());
+        await owner.query(`
+          INSERT INTO "User" ("id", "email", "passwordHash", "name", "updatedAt")
+            VALUES ('${user}', 'runtime-${user}@example.test', 'not-a-hash', 'Runtime', now());
+          INSERT INTO "Organization" ("id", "name", "slug", "updatedAt")
+            VALUES ('${foreign}', 'Foreign', 'runtime-${foreign}', now());
+          INSERT INTO "Membership" ("id", "organizationId", "userId", "role")
+            VALUES ('${randomUUID()}', '${foreign}', '${user}', 'OWNER');
+          INSERT INTO "Invitation" ("id", "organizationId", "email", "role", "tokenHash", "expiresAt")
+            VALUES ('${randomUUID()}', '${foreign}', 'runtime-invitee-${foreign}@example.test', 'AGENT',
+                    '${randomUUID()}', now() + interval '1 day');
+          INSERT INTO "Team" ("id", "organizationId", "name", "updatedAt") VALUES ('${team}', '${foreign}', 'T', now());
+          INSERT INTO "TeamMember" ("organizationId", "teamId", "userId") VALUES ('${foreign}', '${team}', '${user}');
+          INSERT INTO "Customer" ("id", "organizationId", "email", "updatedAt")
+            VALUES ('${customer}', '${foreign}', 'runtime-customer-${foreign}@example.test', now());
+          INSERT INTO "SlaPolicy" ("id", "organizationId", "name", "updatedAt") VALUES ('${policy}', '${foreign}', 'P', now());
+          INSERT INTO "SlaTarget" ("id", "organizationId", "slaPolicyId", "priority", "firstResponseMinutes", "resolutionMinutes")
+            VALUES ('${randomUUID()}', '${foreign}', '${policy}', 'NORMAL', 60, 480);
+          INSERT INTO "Ticket" ("id", "organizationId", "number", "subject", "customerId", "updatedAt")
+            VALUES ('${ticket}', '${foreign}', 1, 'Foreign', '${customer}', now());
+          INSERT INTO "Message" ("id", "organizationId", "ticketId", "authorType", "body")
+            VALUES ('${randomUUID()}', '${foreign}', '${ticket}', 'SYSTEM', 'Foreign');
+          INSERT INTO "Tag" ("id", "organizationId", "name") VALUES ('${tag}', '${foreign}', 'tag');
+          INSERT INTO "TicketTag" ("organizationId", "ticketId", "tagId") VALUES ('${foreign}', '${ticket}', '${tag}');
+          INSERT INTO "TicketEvent" ("id", "organizationId", "ticketId", "actorType", "type")
+            VALUES ('${randomUUID()}', '${foreign}', '${ticket}', 'SYSTEM', 'CREATED');
+          INSERT INTO "AuditLog" ("id", "organizationId", "action") VALUES ('${randomUUID()}', '${foreign}', 'runtime.fixture');
+          INSERT INTO "OrganizationDeletion" ("id", "organizationId", "slug", "deletedByUserId", "memberCount", "ticketCount", "customerCount")
+            VALUES ('${randomUUID()}', '${foreign}', 'runtime-${foreign}', '${user}', 0, 0, 0);
+        `);
+      } finally {
+        await owner.end();
+      }
+      await applyShadowRls(runtime!.role);
+    });
+
+    afterAll(async () => {
+      await removeShadowRls();
+      const owner = new pg.Client({ connectionString: assertSafeTestDatabase(process.env).url });
+      await owner.connect();
+      try {
+        // The organization cascades; its OrganizationDeletion row is append-only and stays.
+        await owner.query(`DELETE FROM "Organization" WHERE "id" = $1`, [foreign]);
+        await owner.query(`DELETE FROM "User" WHERE "id" = $1`, [user]);
+      } finally {
+        await owner.end();
+      }
+    });
+
+    it('every TENANT_TABLES entry has RLS enabled (not forced) with a policy on its tenant key', async () => {
+      for (const [table, column] of Object.entries(TENANT_TABLES)) {
+        const { rows } = await client.query<{ enabled: boolean; forced: boolean; keyed: number }>(
+          `SELECT c.relrowsecurity AS enabled, c.relforcerowsecurity AS forced,
+                  (SELECT count(*)::int FROM pg_catalog.pg_policies p
+                    WHERE p.schemaname = 'public' AND p.tablename = c.relname
+                      AND coalesce(p.qual, p.with_check) LIKE $2) AS keyed
+             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND c.relname = $1`,
+          [table, `%${column === 'id' ? 'id' : `"${column}"`} = pulsedesk_current_org_id()%`],
+        );
+        expect({ table, ...rows[0] }).toEqual({
+          table,
+          enabled: true,
+          forced: false,
+          keyed: expect.any(Number) as unknown,
+        });
+        expect({ table, keyed: rows[0]!.keyed > 0 }).toEqual({ table, keyed: true });
+      }
+    });
+
+    it('cross-tenant SELECT/INSERT/UPDATE/DELETE fail on each real table, per rls-isolation', async () => {
+      const acting = randomUUID(); // another organization's context
+      for (const [table, column] of Object.entries(TENANT_TABLES)) {
+        const key = `"${column}"`;
+        const outcome = async <T>(work: () => Promise<T>): Promise<T> => {
+          await client.query('BEGIN');
+          try {
+            await client.query(`SELECT set_config('app.org_id', $1, true)`, [acting]);
+            return await work();
+          } finally {
+            await client.query('ROLLBACK');
+          }
+        };
+        const visible = await outcome(
+          async () =>
+            (await client.query(`SELECT 1 FROM "${table}" WHERE ${key} = $1`, [foreign])).rowCount,
+        );
+        const updated = await outcome(
+          async () =>
+            (
+              await client.query(`UPDATE "${table}" SET ${key} = ${key} WHERE ${key} = $1`, [
+                foreign,
+              ])
+            ).rowCount,
+        );
+        const deleted = await outcome(
+          async () =>
+            (await client.query(`DELETE FROM "${table}" WHERE ${key} = $1`, [foreign])).rowCount,
+        );
+        // The foreign organization's own values, written from another context: refused by
+        // WITH CHECK before any constraint or unique index is consulted.
+        const inserted = await outcome(() =>
+          sqlState(
+            client.query(
+              `INSERT INTO "${table}" SELECT (jsonb_populate_record(NULL::"${table}", jsonb_build_object($2::text, $1::uuid))).*`,
+              [foreign, column],
+            ),
+          ),
+        );
+        expect({ table, visible, updated, deleted, inserted }).toEqual({
+          table,
+          visible: 0,
+          updated: 0,
+          deleted: 0,
+          inserted: INSUFFICIENT_PRIVILEGE,
+        });
+      }
+    });
+  });
 });

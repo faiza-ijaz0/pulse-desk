@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import pg from 'pg';
 import { loadWorkspaceEnv } from './env.ts';
@@ -147,4 +148,69 @@ export async function prepareRuntimeRole(): Promise<RuntimeTestDatabase | undefi
     `Runtime role "${runtime.role}" ready on ${describeTarget(runtime.target)} (no BYPASSRLS, not an owner).\n`,
   );
   return runtime;
+}
+
+/** The one source of the shadow RLS policies (Phase 3, M2.6; test databases only). */
+export const SHADOW_RLS_SQL_FILE = new URL('../prisma/rls/policies.sql', import.meta.url);
+
+/** The policy-helper functions policies.sql defines (and removeShadowRls drops). */
+const SHADOW_RLS_FUNCTIONS = ['pulsedesk_current_org_id()', 'pulsedesk_current_user_id()'];
+
+async function asTestDatabaseOwner<T>(work: (owner: pg.Client) => Promise<T>): Promise<T> {
+  loadWorkspaceEnv();
+  // Refuses anything but the local test database before connecting.
+  const { url } = assertSafeTestDatabase(process.env);
+  const owner = new pg.Client({ connectionString: url });
+  await owner.connect();
+  try {
+    return await work(owner);
+  } finally {
+    await owner.end();
+  }
+}
+
+/**
+ * Applies the shadow RLS policies (prisma/rls/policies.sql) to the test database as its owner,
+ * and lets `runtimeRole` call the policy helpers. Idempotent. The file runs as one simple-query
+ * message, which PostgreSQL executes as a single implicit transaction: all of it, or none.
+ * Test databases only (assertSafeTestDatabase); never a migration, never production.
+ */
+export async function applyShadowRls(runtimeRole: string): Promise<void> {
+  const sql = readFileSync(SHADOW_RLS_SQL_FILE, 'utf8');
+  await asTestDatabaseOwner(async (owner) => {
+    await owner.query(sql);
+    const role = owner.escapeIdentifier(runtimeRole);
+    for (const fn of SHADOW_RLS_FUNCTIONS) {
+      await owner.query(`GRANT EXECUTE ON FUNCTION ${fn} TO ${role}`);
+    }
+  });
+}
+
+/**
+ * Removes the shadow RLS policies again: drops every `pulsedesk_*` policy in the public
+ * schema, disables RLS on the tables that had it, and drops the helpers. Idempotent.
+ */
+export async function removeShadowRls(): Promise<void> {
+  await asTestDatabaseOwner(async (owner) => {
+    const policies = await owner.query<{ table: string; policy: string }>(
+      `SELECT tablename AS "table", policyname AS "policy" FROM pg_catalog.pg_policies
+        WHERE schemaname = 'public' AND policyname LIKE 'pulsedesk\\_%'`,
+    );
+    for (const { table, policy } of policies.rows) {
+      await owner.query(
+        `DROP POLICY IF EXISTS ${owner.escapeIdentifier(policy)} ON ${owner.escapeIdentifier(table)}`,
+      );
+    }
+    const secured = await owner.query<{ table: string }>(
+      `SELECT c.relname AS "table" FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relrowsecurity`,
+    );
+    for (const { table } of secured.rows) {
+      await owner.query(`ALTER TABLE ${owner.escapeIdentifier(table)} DISABLE ROW LEVEL SECURITY`);
+    }
+    for (const fn of SHADOW_RLS_FUNCTIONS) {
+      await owner.query(`DROP FUNCTION IF EXISTS ${fn}`);
+    }
+  });
 }
