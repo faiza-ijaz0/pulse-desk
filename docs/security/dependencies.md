@@ -44,14 +44,19 @@ overridden or accepted rather than fixed by an ordinary upgrade.
 
 ### Fixed by scoped overrides
 
-| Override                                   | Advisories                                                                         | Reached through                                                                          |
-| ------------------------------------------ | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `cross-spawn@>=7.0.0 <7.1.1` → `^7.1.2`    | GHSA-ghv9-86vm-4v8m (critical), GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f           | `prisma` › `@prisma/dev` › `foreground-child` (`^7.0.6`). Windows-only; Prisma CLI only. |
-| `fast-uri@>=3.0.0 <3.1.9` → `^3.1.9`       | GHSA-w74x-v6f9-j3xg, GHSA-xhq7-xmqj-769h, GHSA-wjr9-j795-jxcr, GHSA-333x-w4r6-6crp | `prisma` › `@prisma/dev` › `@prisma/streams-local` › `ajv` (`^3.0.1`). Prisma CLI only.  |
-| `undici@>=8.0.0 <8.12.2` → `^8.12.2` (dev) | eight advisories incl. GHSA-xjj6-f33q-929c                                         | `vitest`'s `jsdom` test environment. Tests only.                                         |
+| Override                                       | Advisories                                                                                                                                       | Reached through                                                                                                                                                                        |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cross-spawn@>=7.0.0 <7.1.1` → `^7.1.2`        | GHSA-ghv9-86vm-4v8m (critical), GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f                                                                         | `prisma` › `@prisma/dev` › `foreground-child` (`^7.0.6`). Windows-only; Prisma CLI only.                                                                                               |
+| `fast-uri@>=3.0.0 <3.1.9` → `^3.1.9`           | GHSA-w74x-v6f9-j3xg, GHSA-xhq7-xmqj-769h, GHSA-wjr9-j795-jxcr, GHSA-333x-w4r6-6crp                                                               | `prisma` › `@prisma/dev` › `@prisma/streams-local` › `ajv` (`^3.0.1`). Prisma CLI only.                                                                                                |
+| `undici@>=8.0.0 <8.12.2` → `^8.12.2` (dev)     | eight advisories incl. GHSA-xjj6-f33q-929c                                                                                                       | `vitest`'s `jsdom` test environment. Tests only.                                                                                                                                       |
+| `mysql2@<3.25.0` → `3.25.0` (added 2026-12-22) | GHSA-f763-mv98-7rv9 (high, SQL injection under the `NO_BACKSLASH_ESCAPES` SQL mode); vulnerable `<= 3.24.6`, first patched stable release 3.25.0 | `prisma` 7.10.1, which pins `mysql2` **exactly** to 3.24.4; no Prisma 7 release fixes it. Prisma CLI only: Studio's MySQL adapter, never used with PostgreSQL. The API never loads it. |
 
 Each override stays inside the parent's declared range, so no package receives a version it
-doesn't claim to support.
+doesn't claim to support, with one exception: `mysql2`. Prisma pins it exactly, so any fix is
+outside that pin. 3.25.0 is a minor release whose changelog lists no breaking change, and the only
+code that loads it here is Prisma Studio's MySQL adapter, which PulseDesk never runs. Unlike
+`effect` (accepted below), which every Prisma command loads, overriding it is safer than keeping
+the advisory. Remove the override once Prisma ships a fixed `mysql2`.
 
 ### Accepted (reviewed, revisit on the next Prisma release)
 

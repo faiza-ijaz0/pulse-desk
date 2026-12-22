@@ -14,8 +14,9 @@ allowBuilds:
   prisma: false
 
 # Security overrides, each scoped to the vulnerable versions only and staying within the
-# dependent's declared range (reviewed 2026-12-05; docs/security/dependencies.md). Remove an entry
-# once the packages that pull it in ship the fix themselves.
+# dependent's declared range unless its comment says otherwise (reviewed 2026-12-05;
+# docs/security/dependencies.md). Remove an entry once the packages that pull it in ship the fix
+# themselves.
 overrides:
   # GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f (Windows-only command and
   # argument injection), via prisma > @prisma/dev > foreground-child (^7.0.6).
@@ -26,6 +27,10 @@ overrides:
   # Dev only (tests): eight undici advisories (GHSA-xjj6-f33q-929c and others), via
   # vitest's jsdom environment (^8.x).
   'undici@>=8.0.0 <8.12.2': '^8.12.2'
+  # GHSA-f763-mv98-7rv9 (SQL injection under NO_BACKSLASH_ESCAPES), via prisma 7.10.1, which
+  # pins mysql2 exactly (3.24.4): outside that pin, the exception above. Prisma CLI only (Studio's
+  # MySQL adapter); the API never loads it. 3.25.0 is the first patched stable release.
+  'mysql2@<3.25.0': '3.25.0'
 
 # Reviewed advisories that `pnpm audit` may skip (docs/security/dependencies.md has the reasoning
 # for each). Never add one without that write-up.
