@@ -101,11 +101,12 @@ export function createTicketWrites({
       return repository.write(tenant.organizationId, async (scope) => {
         // Validate before taking a number, so a rejected request leaves no gap.
         await assertReferencesExist(scope, input);
+        // The default SLA policy is a referenced row too: locked before the organization.
+        const sla = await scope.defaultSlaTarget(input.priority);
         // Deleted since this request's tenant check: answer as any later request would.
         if (!(await scope.organizationExists())) throw new NoActiveOrganizationError();
         const now = clock.now();
         const customer = await scope.upsertCustomer(input.customer.email, input.customer.name);
-        const sla = await scope.defaultSlaTarget(input.priority);
         const number = await scope.nextTicketNumber();
         const ticket = await scope.createTicket({
           number,

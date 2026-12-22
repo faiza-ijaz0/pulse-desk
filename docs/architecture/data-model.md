@@ -591,6 +591,20 @@ Consequences, each covered by a coordinated test in `concurrency.int.test.ts`:
   `NO_ACTIVE_ORGANIZATION`, like any later request, instead of retrying into a foreign-key
   violation. A rename that waits behind a deletion gets the same answer. (Covered by coordinated
   tests in `organization-lifecycle.int.test.ts`.)
+- Ticket creation also locks the organization's default SLA policy row `FOR KEY SHARE`, after
+  validating its references and **before** the Organization row, and takes the new ticket's
+  `slaPolicyId` and SLA targets from that locked row. Organization deletion locks every SLA policy
+  `FOR UPDATE` before the Organization row too, so both take the two rows in the same order:
+  whichever locks the policy row first goes first, and the other waits before it holds the
+  Organization row. Before, the only policy lock was the ticket insert's foreign-key check, taken
+  after the Organization row, so a creation and a deletion could each hold the row the other
+  needed (a lock-order inversion that CI hit as a deadlock). A creation that waits behind a
+  deletion there finds no policy and no organization, and answers 403 as above. This removes that
+  one inversion; it is an ordering safeguard, not a guarantee that no deadlock can occur: the
+  membership-vs-team case above remains (handled by the bounded retry), and a ticket for an
+  existing customer still takes that customer's foreign-key lock after the Organization row.
+  (Covered by a coordinated test in `organization-lifecycle.int.test.ts` that also checks
+  PostgreSQL's deadlock counter.)
 - The SLA pause gate's activation and deactivation take `LOCK TABLE "Ticket" IN EXCLUSIVE
 MODE` first and the gate row second; ticket status writes lock their ticket row first and only
   then read the gate (no lock). Nothing locks the gate row and then touches tickets, so there is

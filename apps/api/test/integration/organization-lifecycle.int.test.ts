@@ -526,7 +526,93 @@ async function holdTicket(ticketId: string) {
 
 const DELETE_WAITING = '%DELETE FROM%"Organization"%';
 
+/**
+ * Holds `organizationId`'s row FOR NO KEY UPDATE in a transaction of its own until `release()`.
+ * Ticket creation's FOR KEY SHARE and its inserts' foreign-key checks pass it; the ticket-number
+ * increment (an UPDATE) waits. `release()` is idempotent; `done` settles once the transaction
+ * has ended and the lock is gone.
+ */
+async function holdOrganization(organizationId: string) {
+  let release: () => void = () => undefined;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let locked: () => void = () => undefined;
+  const isLocked = new Promise<void>((resolve) => (locked = resolve));
+  const done = db.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "Organization" WHERE "id" = ${organizationId}::uuid FOR NO KEY UPDATE`;
+      locked();
+      await released;
+    },
+    { timeout: 30_000 },
+  );
+  await Promise.race([isLocked, done]);
+  return { release, done };
+}
+
+/** Deadlocks PostgreSQL has detected in this database so far (cumulative statistics). */
+async function deadlockCount(): Promise<number> {
+  const [row] = await db.$queryRaw<{ n: number }[]>`
+    SELECT deadlocks::int AS n FROM pg_stat_database WHERE datname = current_database()`;
+  return row?.n ?? 0;
+}
+
 describe('organization lifecycle races', () => {
+  // First in this block: the cumulative deadlock counter must not pick up a late report from an
+  // uncoordinated race test below.
+  it('a ticket created while a deletion takes its locks never deadlocks with it (SLA policy lock order)', async () => {
+    const org = await registerOwner(built.app, 'race-delete-sla');
+    const admin = await member(org, 'ADMIN', 'race-delete-sla-ad');
+    const name = (await db.organization.findUniqueOrThrow({ where: { id: org.organizationId } }))
+      .name;
+    // Registration created the default policy: the new ticket references it.
+    await db.slaPolicy.findFirstOrThrow({
+      where: { organizationId: org.organizationId, isDefault: true },
+    });
+    const deadlocksBefore = await deadlockCount();
+
+    const held = await holdOrganization(org.organizationId);
+    const pending: Promise<Response>[] = [];
+    try {
+      // 1. The creation takes its locks up to the ticket number, then waits on the held row.
+      const creation = Promise.resolve(
+        admin.client.post('/api/v1/tickets', {
+          subject: 'Created while the deletion locks',
+          customer: { email: 'race-delete-sla-new@example.com' },
+          message: 'Hello',
+        }),
+      );
+      pending.push(creation);
+      await blockedOn('%UPDATE%"Organization"%"ticketSequence"%');
+
+      // 2. The deletion takes its locks in order until one is held: the SLA policy (held by the
+      //    creation FOR KEY SHARE) or, if the creation hadn't locked it, the Organization row.
+      //    Only the deletion runs `… FOR UPDATE` statements here.
+      const deletion = Promise.resolve(
+        org.client.delete('/api/v1/organization').send(deleteBody(name)),
+      );
+      pending.push(deletion);
+      await blockedOn('%FOR UPDATE%');
+
+      // 3. The creation goes on to insert the ticket, whose foreign key needs the SLA policy row.
+      //    Holding it already, it finishes; otherwise it and the deletion would wait on each
+      //    other (SlaPolicy ↔ Organization) until PostgreSQL aborted one.
+      held.release();
+      const [created, deleted] = [await creation, await deletion];
+      for (const res of [created, deleted]) NO_500(res);
+      expect(created.status).toBe(201);
+      expect(deleted.status).toBe(204);
+      expect(Object.values(await tenantCounts(org.organizationId)).every((n) => n === 0)).toBe(
+        true,
+      );
+      // The retry would hide a deadlock from the statuses above; the database still counts it.
+      expect(await deadlockCount()).toBe(deadlocksBefore);
+    } finally {
+      held.release();
+      await held.done.catch(() => undefined);
+      await Promise.allSettled(pending);
+    }
+  });
+
   it('two last owners leaving at once: exactly one succeeds, an owner always remains', async () => {
     const org = await registerOwner(built.app, 'race-leave');
     const coOwner = await member(org, 'OWNER', 'race-leave-b');
@@ -666,8 +752,9 @@ describe('organization lifecycle races', () => {
         }),
       );
       pending.push(creation);
-      // Waiting on the deletion's Organization row lock, before inserting anything.
-      await blockedOn('%"Organization"%FOR KEY SHARE%');
+      // Waiting on the deletion's SLA policy lock, before inserting anything: ticket creation
+      // locks the default SLA policy before the Organization row, as the deletion does.
+      await blockedOn('%"SlaPolicy"%FOR KEY SHARE%');
 
       held.release();
       const [deleted, created] = [await deletion, await creation];

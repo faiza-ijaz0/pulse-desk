@@ -629,14 +629,14 @@ describe('creating a ticket: the organization check', () => {
     return { writes: createTicketWrites({ repository, clock: { now: () => CREATED } }), calls };
   }
 
-  it('locks the organization after validating references and before the first insert', async () => {
+  it('locks the referenced rows and the default SLA policy before the organization, then inserts', async () => {
     const { writes, calls } = recordingScope(true);
     await expect(writes.create(tenant, input)).resolves.toBe(7);
     expect(calls).toEqual([
       'existingReferences',
+      'defaultSlaTarget',
       'organizationExists',
       'upsertCustomer',
-      'defaultSlaTarget',
       'nextTicketNumber',
       'createTicket',
       'changeTags',
@@ -650,6 +650,6 @@ describe('creating a ticket: the organization check', () => {
     const error: unknown = await writes.create(tenant, input).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(NoActiveOrganizationError);
     expect(error).toMatchObject({ status: 403, code: 'NO_ACTIVE_ORGANIZATION' });
-    expect(calls).toEqual(['existingReferences', 'organizationExists']);
+    expect(calls).toEqual(['existingReferences', 'defaultSlaTarget', 'organizationExists']);
   });
 });

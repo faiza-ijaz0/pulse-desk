@@ -250,11 +250,21 @@ function writeScope(tx: TransactionClient, organizationId: string) {
       });
     },
 
+    /**
+     * The default SLA policy's target for `priority`, locking that policy row FOR KEY SHARE
+     * until the transaction ends: the lock the new ticket's foreign key to it takes anyway,
+     * taken early. The target and the ticket's `slaPolicyId` come from this locked row.
+     *
+     * Call this before organizationExists: organization deletion locks SLA policies FOR UPDATE
+     * before the Organization row, so taking this lock after the Organization row would let the
+     * two wait on each other (lock order: referenced rows, then the Organization row).
+     */
     async defaultSlaTarget(priority: TicketPriority): Promise<SlaTarget | null> {
-      const policy = await tx.slaPolicy.findFirst({
-        where: { organizationId, isDefault: true },
-        select: { id: true },
-      });
+      // At most one default per organization (partial unique index SlaPolicy_one_default_per_org_key).
+      const [policy] = await tx.$queryRaw<{ id: string }[]>`
+        SELECT "id" FROM "SlaPolicy"
+        WHERE "organizationId" = ${organizationId}::uuid AND "isDefault"
+        FOR KEY SHARE`;
       return policy ? slaTarget(policy.id, priority) : null;
     },
 
@@ -312,8 +322,8 @@ function writeScope(tx: TransactionClient, organizationId: string) {
      * created; a write that arrives after the deletion waits for it and then finds no row.
      * Concurrent writers don't block each other: FOR KEY SHARE conflicts only with FOR UPDATE.
      *
-     * Call this after existingReferences and before the first insert (lock order: referenced
-     * rows, then the Organization row, then the rows under it).
+     * Call this after existingReferences and defaultSlaTarget and before the first insert (lock
+     * order: referenced rows, then the Organization row, then the rows under it).
      */
     async organizationExists(): Promise<boolean> {
       const rows = await tx.$queryRaw<{ id: string }[]>`
