@@ -31,6 +31,10 @@ overrides:
   # pins mysql2 exactly (3.24.4): outside that pin, the exception above. Prisma CLI only (Studio's
   # MySQL adapter); the API never loads it. 3.25.0 is the first patched stable release.
   'mysql2@<3.25.0': '3.25.0'
+  # Dev only (lint): GHSA-rfgr-cjwv-66j6 (ReDoS in range parsing), via eslint-plugin-react-hooks >
+  # @babel/core (^6.3.1) and typescript-eslint > @typescript-eslint/typescript-estree (^7.7.3).
+  'semver@>=6.0.0 <6.3.2': '^6.3.2'
+  'semver@>=7.0.0 <7.8.6': '^7.8.6'
 
 # Reviewed advisories that `pnpm audit` may skip (docs/security/dependencies.md has the reasoning
 # for each). Never add one without that write-up.
